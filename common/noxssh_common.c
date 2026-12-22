@@ -106,6 +106,7 @@ static void netnox_ssh_debug_hex_full(const char * label, const uint8_t * buf, u
 #include "../noxtls/noxtls-lib/mdigest/noxtls_sha.h"
 #include "../noxtls/noxtls-lib/encryption/aes/noxtls_aes.h"
 #include "../noxtls/noxtls-lib/mdigest/noxtls_hash.h"
+#include "noxssh_kex.h"
 
 /** @brief CR byte value used by SSH identification framing. */
 #define NETNOX_SSH_CHAR_CR ((char)'\r')
@@ -142,13 +143,26 @@ static netnox_return_t netnox_ssh_handle_server_kexinit(netnox_ssh_client_t * cl
 static netnox_return_t netnox_ssh_sha256(const uint8_t * data,
                                          uint32_t data_len,
                                          uint8_t * out_hash32);
-static netnox_return_t netnox_ssh_verify_server_host_key_signature(const uint8_t * host_key_blob,
+static netnox_return_t netnox_ssh_verify_server_host_key_signature(const char * host_key_alg,
+                                                                    const uint8_t * host_key_blob,
                                                                     uint32_t host_key_blob_len,
                                                                     const uint8_t * sig_blob,
                                                                     uint32_t sig_blob_len,
                                                                     const uint8_t * exchange_hash,
                                                                     uint32_t exchange_hash_len);
 static netnox_return_t netnox_ssh_wait_userauth_result(netnox_ssh_client_t * client);
+static netnox_return_t netnox_ssh_recv_packet(netnox_ssh_client_t * client,
+                                              uint8_t * payload_out,
+                                              uint32_t payload_max,
+                                              uint32_t * payload_len_out);
+static netnox_return_t netnox_ssh_perform_kex(netnox_ssh_client_t * client);
+static netnox_return_t netnox_ssh_defer_push(netnox_ssh_client_t * client,
+                                             const uint8_t * payload,
+                                             uint32_t payload_len);
+static netnox_return_t netnox_ssh_handle_transport_message(netnox_ssh_client_t * client,
+                                                           const uint8_t * payload,
+                                                           uint32_t payload_len,
+                                                           int * out_handled);
 static netnox_return_t netnox_ssh_payload_read_string_view(const uint8_t * payload,
                                                            uint32_t payload_len,
                                                            uint32_t * offset,
@@ -221,7 +235,16 @@ static netnox_return_t netnox_ssh_sha256(const uint8_t * data,
     return NETNOX_RETURN_SUCCESS;
 }
 
-static netnox_return_t netnox_ssh_verify_server_host_key_signature(const uint8_t * host_key_blob,
+/**
+ * @brief Verify the server's signature over H with the negotiated host key algorithm.
+ * @internal
+ *
+ * The signature algorithm must be the negotiated one (RFC 4253 section 7.1):
+ * ssh-ed25519 (RFC 8709), rsa-sha2-256 (RFC 8332) or legacy ssh-rsa, so a
+ * server cannot downgrade an rsa-sha2-256 negotiation to an SHA-1 signature.
+ */
+static netnox_return_t netnox_ssh_verify_server_host_key_signature(const char * host_key_alg,
+                                                                    const uint8_t * host_key_blob,
                                                                     uint32_t host_key_blob_len,
                                                                     const uint8_t * sig_blob,
                                                                     uint32_t sig_blob_len,
@@ -251,7 +274,7 @@ static netnox_return_t netnox_ssh_verify_server_host_key_signature(const uint8_t
     static const char alg_ssh_rsa[] = "ssh-rsa";
     static const char alg_rsa_sha2_256[] = "rsa-sha2-256";
 
-    if(host_key_blob == NULL || host_key_blob_len == 0u ||
+    if(host_key_alg == NULL || host_key_blob == NULL || host_key_blob_len == 0u ||
        sig_blob == NULL || sig_blob_len == 0u ||
        exchange_hash == NULL || exchange_hash_len == 0u) {
         return NETNOX_RETURN_BAD_PARAM;
@@ -264,6 +287,11 @@ static netnox_return_t netnox_ssh_verify_server_host_key_signature(const uint8_t
     if(netnox_ssh_payload_read_string_view(sig_blob, sig_blob_len, &sig_off, &sig_alg, &sig_alg_len) != NETNOX_RETURN_SUCCESS ||
        netnox_ssh_payload_read_string_view(sig_blob, sig_blob_len, &sig_off, &sig_data, &sig_data_len) != NETNOX_RETURN_SUCCESS) {
         SSH_DEBUG("hostkey verify: failed to parse signature blob");
+        return NETNOX_RETURN_FAILED;
+    }
+    if(sig_alg_len != (uint32_t)strlen(host_key_alg) || memcmp(sig_alg, host_key_alg, sig_alg_len) != 0) {
+        SSH_DEBUG("hostkey verify: signature algorithm %.*s does not match negotiated %s",
+                  (int)sig_alg_len, (const char *)sig_alg, host_key_alg);
         return NETNOX_RETURN_FAILED;
     }
 
@@ -773,658 +801,347 @@ static netnox_return_t netnox_ssh_payload_read_string_view(const uint8_t * paylo
     return NETNOX_RETURN_SUCCESS;
 }
 
-/**
- * @brief Return whether a required token exists in a comma-separated SSH namelist.
- * @internal
- *
- * @param list Pointer to namelist bytes (not null-terminated).
- * @param list_len Namelist length.
- * @param token Null-terminated required token.
- *
- * @return 1 when token is found, otherwise 0.
- */
-static int netnox_ssh_namelist_contains(const uint8_t * list, uint32_t list_len, const char * token)
+/** @brief Algorithms chosen for one key exchange (RFC 4253 section 7.1). */
+typedef struct
 {
-    uint32_t start = 0u;
-    uint32_t token_len = 0u;
+    noxssh_kex_alg_t kex;
+    noxssh_cipher_alg_t c2s_cipher;
+    noxssh_cipher_alg_t s2c_cipher;
+    char host_key_alg[32];
+    uint8_t strict;
+} netnox_ssh_negotiated_t;
 
-    if(list == NULL || token == NULL) {
-        return 0;
-    }
-    token_len = (uint32_t)strlen(token);
-    if(token_len == 0u) {
-        return 0;
-    }
-
-    while(start < list_len) {
-        uint32_t end = start;
-        while(end < list_len && list[end] != (uint8_t)',') {
-            end++;
-        }
-        if((end - start) == token_len && memcmp(&list[start], token, token_len) == 0) {
-            return 1;
-        }
-        if(end >= list_len) {
-            break;
-        }
-        start = end + 1u;
-    }
-    return 0;
-}
+/** @brief Number of name-lists in a KEXINIT payload. */
+#define NETNOX_SSH_KEXINIT_LIST_COUNT (10u)
 
 /**
- * @brief Parse and validate required algorithm names from server SSH_MSG_KEXINIT.
- * @internal
- *
- * @param payload Server KEXINIT payload bytes.
- * @param payload_len Payload length.
- *
- * @return NETNOX_RETURN_SUCCESS if required algorithms are offered, otherwise NETNOX_RETURN_FAILED.
- */
-static netnox_return_t netnox_ssh_validate_server_kexinit(const uint8_t * payload, uint32_t payload_len)
-{
-    uint32_t offset = 0u;
-    const uint8_t * field = NULL;
-    uint32_t field_len = 0u;
-
-    if(payload == NULL || payload_len < (1u + NETNOX_SSH_KEXINIT_COOKIE_LEN)) {
-        return NETNOX_RETURN_BAD_PARAM;
-    }
-    if(payload[0] != NETNOX_SSH_MSG_KEXINIT) {
-        return NETNOX_RETURN_FAILED;
-    }
-
-    offset = 1u + NETNOX_SSH_KEXINIT_COOKIE_LEN;
-
-    if(netnox_ssh_payload_read_string_view(payload, payload_len, &offset, &field, &field_len) != NETNOX_RETURN_SUCCESS ||
-       netnox_ssh_namelist_contains(field, field_len, NETNOX_SSH_REQUIRED_KEX_ALG) == 0) {
-        SSH_DEBUG("kexinit: required kex algorithm not offered: %s", NETNOX_SSH_REQUIRED_KEX_ALG);
-        return NETNOX_RETURN_FAILED;
-    }
-    if(netnox_ssh_payload_read_string_view(payload, payload_len, &offset, &field, &field_len) != NETNOX_RETURN_SUCCESS ||
-       netnox_ssh_namelist_contains(field, field_len, NETNOX_SSH_REQUIRED_HOST_KEY_ALG) == 0) {
-        SSH_DEBUG("kexinit: required host key algorithm not offered: %s", NETNOX_SSH_REQUIRED_HOST_KEY_ALG);
-        return NETNOX_RETURN_FAILED;
-    }
-    if(netnox_ssh_payload_read_string_view(payload, payload_len, &offset, &field, &field_len) != NETNOX_RETURN_SUCCESS ||
-       netnox_ssh_namelist_contains(field, field_len, NETNOX_SSH_REQUIRED_CIPHER_ALG) == 0) {
-        SSH_DEBUG("kexinit: required c2s cipher not offered: %s", NETNOX_SSH_REQUIRED_CIPHER_ALG);
-        return NETNOX_RETURN_FAILED;
-    }
-    if(netnox_ssh_payload_read_string_view(payload, payload_len, &offset, &field, &field_len) != NETNOX_RETURN_SUCCESS ||
-       netnox_ssh_namelist_contains(field, field_len, NETNOX_SSH_REQUIRED_CIPHER_ALG) == 0) {
-        SSH_DEBUG("kexinit: required s2c cipher not offered: %s", NETNOX_SSH_REQUIRED_CIPHER_ALG);
-        return NETNOX_RETURN_FAILED;
-    }
-    if(netnox_ssh_payload_read_string_view(payload, payload_len, &offset, &field, &field_len) != NETNOX_RETURN_SUCCESS ||
-       netnox_ssh_namelist_contains(field, field_len, NETNOX_SSH_REQUIRED_MAC_ALG) == 0) {
-        SSH_DEBUG("kexinit: required c2s MAC not offered: %s", NETNOX_SSH_REQUIRED_MAC_ALG);
-        return NETNOX_RETURN_FAILED;
-    }
-    if(netnox_ssh_payload_read_string_view(payload, payload_len, &offset, &field, &field_len) != NETNOX_RETURN_SUCCESS ||
-       netnox_ssh_namelist_contains(field, field_len, NETNOX_SSH_REQUIRED_MAC_ALG) == 0) {
-        SSH_DEBUG("kexinit: required s2c MAC not offered: %s", NETNOX_SSH_REQUIRED_MAC_ALG);
-        return NETNOX_RETURN_FAILED;
-    }
-    if(netnox_ssh_payload_read_string_view(payload, payload_len, &offset, &field, &field_len) != NETNOX_RETURN_SUCCESS ||
-       netnox_ssh_namelist_contains(field, field_len, NETNOX_SSH_REQUIRED_COMPRESSION_ALG) == 0) {
-        SSH_DEBUG("kexinit: required c2s compression not offered: %s", NETNOX_SSH_REQUIRED_COMPRESSION_ALG);
-        return NETNOX_RETURN_FAILED;
-    }
-    if(netnox_ssh_payload_read_string_view(payload, payload_len, &offset, &field, &field_len) != NETNOX_RETURN_SUCCESS ||
-       netnox_ssh_namelist_contains(field, field_len, NETNOX_SSH_REQUIRED_COMPRESSION_ALG) == 0) {
-        SSH_DEBUG("kexinit: required s2c compression not offered: %s", NETNOX_SSH_REQUIRED_COMPRESSION_ALG);
-        return NETNOX_RETURN_FAILED;
-    }
-
-    return NETNOX_RETURN_SUCCESS;
-}
-
-/**
- * @brief Append raw bytes into a growable hash-input buffer.
+ * @brief Split a KEXINIT payload into its ten name-lists.
  * @internal
  */
-static netnox_return_t netnox_ssh_buf_append(uint8_t * out,
-                                             uint32_t * out_len,
-                                             uint32_t out_max,
-                                             const uint8_t * in,
-                                             uint32_t in_len)
+static netnox_return_t netnox_ssh_parse_kexinit_lists(const uint8_t * payload,
+                                                      uint32_t payload_len,
+                                                      const uint8_t * lists[NETNOX_SSH_KEXINIT_LIST_COUNT],
+                                                      uint32_t lens[NETNOX_SSH_KEXINIT_LIST_COUNT])
 {
-    if(out == NULL || out_len == NULL || (in_len > 0u && in == NULL)) {
+    uint32_t offset = 1u + NETNOX_SSH_KEXINIT_COOKIE_LEN;
+    uint32_t i = 0u;
+
+    if(payload == NULL || payload_len < offset || payload[0] != NETNOX_SSH_MSG_KEXINIT) {
         return NETNOX_RETURN_BAD_PARAM;
     }
-    if((*out_len + in_len) > out_max) {
-        return NETNOX_RETURN_BAD_PARAM;
+    for(i = 0u; i < NETNOX_SSH_KEXINIT_LIST_COUNT; i++) {
+        if(netnox_ssh_payload_read_string_view(payload, payload_len, &offset, &lists[i], &lens[i]) != NETNOX_RETURN_SUCCESS) {
+            return NETNOX_RETURN_FAILED;
+        }
     }
-    if(in_len > 0u) {
-        memcpy(&out[*out_len], in, in_len);
-        *out_len += in_len;
+    /* first_kex_packet_follows (1) + reserved (4) */
+    if(offset + 5u > payload_len) {
+        return NETNOX_RETURN_FAILED;
     }
     return NETNOX_RETURN_SUCCESS;
 }
 
 /**
- * @brief Append SSH mpint from a fixed-length big-endian unsigned byte string.
+ * @brief Negotiate every algorithm from the two KEXINIT payloads.
  * @internal
+ *
+ * The chosen method in each category is the first client entry the server also
+ * lists. Only implemented algorithms are offered, so the result is always one
+ * this client can run; anything else is rejected defensively.
  */
-static netnox_return_t netnox_ssh_buf_append_mpint_be(uint8_t * out,
-                                                      uint32_t * out_len,
-                                                      uint32_t out_max,
-                                                      const uint8_t * in,
-                                                      uint32_t in_len)
+static netnox_return_t netnox_ssh_negotiate_algorithms(netnox_ssh_client_t * client,
+                                                       netnox_ssh_negotiated_t * neg)
 {
-    uint32_t first = 0u;
-    uint32_t value_len = 0u;
-    uint8_t zero = 0u;
+    const uint8_t * c_lists[NETNOX_SSH_KEXINIT_LIST_COUNT];
+    const uint8_t * s_lists[NETNOX_SSH_KEXINIT_LIST_COUNT];
+    uint32_t c_lens[NETNOX_SSH_KEXINIT_LIST_COUNT];
+    uint32_t s_lens[NETNOX_SSH_KEXINIT_LIST_COUNT];
+    char name[64];
 
-    if(out == NULL || out_len == NULL || in == NULL) {
+    if(client == NULL || neg == NULL) {
         return NETNOX_RETURN_BAD_PARAM;
     }
-
-    while(first < in_len && in[first] == 0u) {
-        first++;
+    memset(neg, 0, sizeof(*neg));
+    if(netnox_ssh_parse_kexinit_lists(client->kexinit_client_payload, client->kexinit_client_payload_len, c_lists, c_lens) != NETNOX_RETURN_SUCCESS ||
+       netnox_ssh_parse_kexinit_lists(client->kexinit_server_payload, client->kexinit_server_payload_len, s_lists, s_lens) != NETNOX_RETURN_SUCCESS) {
+        SSH_DEBUG("kexinit: malformed KEXINIT payload");
+        return NETNOX_RETURN_FAILED;
     }
-    if(first == in_len) {
-        return netnox_ssh_payload_append_u32(out, out_len, out_max, 0u);
-    }
 
-    value_len = in_len - first;
-    if((in[first] & 0x80u) != 0u) {
-        if(netnox_ssh_payload_append_u32(out, out_len, out_max, value_len + 1u) != NETNOX_RETURN_SUCCESS) {
-            return NETNOX_RETURN_BAD_PARAM;
-        }
-        if(netnox_ssh_buf_append(out, out_len, out_max, &zero, 1u) != NETNOX_RETURN_SUCCESS) {
-            return NETNOX_RETURN_BAD_PARAM;
-        }
+    if(noxssh_negotiate_name(c_lists[0], c_lens[0], s_lists[0], s_lens[0], name, (uint32_t)sizeof(name)) != NETNOX_RETURN_SUCCESS ||
+       (neg->kex = noxssh_kex_alg_from_name((const uint8_t *)name, (uint32_t)strlen(name))) == NOXSSH_KEX_NONE) {
+        SSH_DEBUG("kexinit: no common key exchange method (offered: %s; server: %.*s)",
+                  client->kex_alg_list, (int)s_lens[0], (const char *)s_lists[0]);
+        return NETNOX_RETURN_FAILED;
+    }
+    /* Strict KEX is negotiated by the initial KEXINIT only. */
+    if(client->first_kex_done == 0u) {
+        neg->strict = (uint8_t)noxssh_namelist_contains(s_lists[0], s_lens[0], NOXSSH_KEX_STRICT_SERVER);
     } else {
-        if(netnox_ssh_payload_append_u32(out, out_len, out_max, value_len) != NETNOX_RETURN_SUCCESS) {
-            return NETNOX_RETURN_BAD_PARAM;
-        }
+        neg->strict = client->kex_strict;
     }
 
-    return netnox_ssh_buf_append(out, out_len, out_max, &in[first], value_len);
-}
+    if(noxssh_negotiate_name(c_lists[1], c_lens[1], s_lists[1], s_lens[1],
+                             neg->host_key_alg, (uint32_t)sizeof(neg->host_key_alg)) != NETNOX_RETURN_SUCCESS ||
+       (strcmp(neg->host_key_alg, "ssh-ed25519") != 0 &&
+        strcmp(neg->host_key_alg, "rsa-sha2-256") != 0 &&
+        strcmp(neg->host_key_alg, "ssh-rsa") != 0)) {
+        SSH_DEBUG("kexinit: no common host key algorithm (server: %.*s)", (int)s_lens[1], (const char *)s_lists[1]);
+        return NETNOX_RETURN_FAILED;
+    }
 
-/**
- * @brief Append SSH mpint for a fixed 32-byte value (curve25519 K per RFC 8731 section 3.1).
- * @internal
- *
- * RFC 8731: "The 32 or 56 bytes of X are converted into K by interpreting the octets as
- * an unsigned fixed-length integer encoded in network byte order." Some servers
- * (e.g. Dropbear) encode K as a fixed 32-byte mpint (no leading-zero stripping).
- * Use this for exchange hash and key derivation when shared secret is 32 bytes.
- */
-static netnox_return_t netnox_ssh_buf_append_mpint_be_32(uint8_t * out,
-                                                         uint32_t * out_len,
-                                                         uint32_t out_max,
-                                                         const uint8_t * in)
-{
-    uint8_t zero = 0u;
+    if(noxssh_negotiate_name(c_lists[2], c_lens[2], s_lists[2], s_lens[2], name, (uint32_t)sizeof(name)) != NETNOX_RETURN_SUCCESS ||
+       (neg->c2s_cipher = noxssh_cipher_from_name((const uint8_t *)name, (uint32_t)strlen(name))) == NOXSSH_CIPHER_NONE) {
+        SSH_DEBUG("kexinit: no common client-to-server cipher (server: %.*s)", (int)s_lens[2], (const char *)s_lists[2]);
+        return NETNOX_RETURN_FAILED;
+    }
+    if(noxssh_negotiate_name(c_lists[3], c_lens[3], s_lists[3], s_lens[3], name, (uint32_t)sizeof(name)) != NETNOX_RETURN_SUCCESS ||
+       (neg->s2c_cipher = noxssh_cipher_from_name((const uint8_t *)name, (uint32_t)strlen(name))) == NOXSSH_CIPHER_NONE) {
+        SSH_DEBUG("kexinit: no common server-to-client cipher (server: %.*s)", (int)s_lens[3], (const char *)s_lists[3]);
+        return NETNOX_RETURN_FAILED;
+    }
+    if(noxssh_negotiate_name(c_lists[4], c_lens[4], s_lists[4], s_lens[4], name, (uint32_t)sizeof(name)) != NETNOX_RETURN_SUCCESS ||
+       strcmp(name, NETNOX_SSH_REQUIRED_MAC_ALG) != 0 ||
+       noxssh_negotiate_name(c_lists[5], c_lens[5], s_lists[5], s_lens[5], name, (uint32_t)sizeof(name)) != NETNOX_RETURN_SUCCESS ||
+       strcmp(name, NETNOX_SSH_REQUIRED_MAC_ALG) != 0) {
+        SSH_DEBUG("kexinit: server does not offer %s", NETNOX_SSH_REQUIRED_MAC_ALG);
+        return NETNOX_RETURN_FAILED;
+    }
+    if(noxssh_negotiate_name(c_lists[6], c_lens[6], s_lists[6], s_lens[6], name, (uint32_t)sizeof(name)) != NETNOX_RETURN_SUCCESS ||
+       strcmp(name, NETNOX_SSH_REQUIRED_COMPRESSION_ALG) != 0 ||
+       noxssh_negotiate_name(c_lists[7], c_lens[7], s_lists[7], s_lens[7], name, (uint32_t)sizeof(name)) != NETNOX_RETURN_SUCCESS ||
+       strcmp(name, NETNOX_SSH_REQUIRED_COMPRESSION_ALG) != 0) {
+        SSH_DEBUG("kexinit: server does not offer compression %s", NETNOX_SSH_REQUIRED_COMPRESSION_ALG);
+        return NETNOX_RETURN_FAILED;
+    }
 
-    if(out == NULL || out_len == NULL || in == NULL) {
-        return NETNOX_RETURN_BAD_PARAM;
-    }
-    if((*out_len + 4u + 33u) > out_max) {
-        return NETNOX_RETURN_BAD_PARAM;
-    }
-    /* If high bit of first byte is set, prepend 0x00 for positive mpint (RFC 4251). */
-    if((in[0] & 0x80u) != 0u) {
-        netnox_ssh_write_u32_be(&out[*out_len], 33u);
-        *out_len += 4u;
-        out[*out_len] = zero;
-        *out_len += 1u;
-        memcpy(&out[*out_len], in, 32u);
-        *out_len += 32u;
-    } else {
-        netnox_ssh_write_u32_be(&out[*out_len], 32u);
-        *out_len += 4u;
-        memcpy(&out[*out_len], in, 32u);
-        *out_len += 32u;
-    }
+    SSH_DEBUG("kex: algorithm %s%s, host key %s, ciphers %s/%s, MAC %s%s",
+              noxssh_kex_alg_name(neg->kex),
+              noxssh_kex_alg_is_pq(neg->kex) ? " (post-quantum hybrid)" : "",
+              neg->host_key_alg,
+              noxssh_cipher_name(neg->c2s_cipher),
+              noxssh_cipher_name(neg->s2c_cipher),
+              NETNOX_SSH_REQUIRED_MAC_ALG,
+              neg->strict ? ", strict KEX" : "");
     return NETNOX_RETURN_SUCCESS;
 }
 
 /**
- * @brief Compute SSH exchange hash H for curve25519-sha256 (RFC 5656 section 4, RFC 8731).
+ * @brief Derive and activate new transport keys after both NEWKEYS (RFC 4253 section 7.2).
  * @internal
- *
- * H = HASH(V_C || V_S || I_C || I_S || K_S || Q_C || Q_S || K)
- * All as SSH strings (length-prefix) except K as mpint. session_id = H (first KEX).
  */
-static netnox_return_t netnox_ssh_compute_exchange_hash(netnox_ssh_client_t * client,
-                                                        const uint8_t * host_key_blob,
-                                                        uint32_t host_key_blob_len,
-                                                        const uint8_t * client_pub,
-                                                        uint32_t client_pub_len,
-                                                        const uint8_t * server_pub,
-                                                        uint32_t server_pub_len,
-                                                        const uint8_t * shared_secret_raw,
-                                                        uint32_t shared_secret_raw_len,
-                                                        uint8_t out_hash[32])
+static netnox_return_t netnox_ssh_derive_transport_keys(netnox_ssh_client_t * client,
+                                                        const netnox_ssh_negotiated_t * neg)
 {
-    uint8_t h_input[4096];
-    uint32_t h_input_len = 0u;
-    noxtls_sha_ctx_t sha_ctx;
-    noxtls_return_t noxrc = NOXTLS_RETURN_FAILED;
-
-    if(client == NULL || host_key_blob == NULL || client_pub == NULL || server_pub == NULL ||
-       shared_secret_raw == NULL || out_hash == NULL) {
-        return NETNOX_RETURN_BAD_PARAM;
-    }
-
-    if(netnox_ssh_payload_append_string(h_input, &h_input_len, (uint32_t)sizeof(h_input),
-                                        (const uint8_t *)client->client_ident,
-                                        (uint32_t)strlen(client->client_ident)) != NETNOX_RETURN_SUCCESS) {
-        return NETNOX_RETURN_FAILED;
-    }
-    if(netnox_ssh_payload_append_string(h_input, &h_input_len, (uint32_t)sizeof(h_input),
-                                        (const uint8_t *)client->server_ident,
-                                        (uint32_t)strlen(client->server_ident)) != NETNOX_RETURN_SUCCESS) {
-        return NETNOX_RETURN_FAILED;
-    }
-    if(netnox_ssh_payload_append_string(h_input, &h_input_len, (uint32_t)sizeof(h_input),
-                                        client->kexinit_client_payload,
-                                        client->kexinit_client_payload_len) != NETNOX_RETURN_SUCCESS) {
-        return NETNOX_RETURN_FAILED;
-    }
-    if(netnox_ssh_payload_append_string(h_input, &h_input_len, (uint32_t)sizeof(h_input),
-                                        client->kexinit_server_payload,
-                                        client->kexinit_server_payload_len) != NETNOX_RETURN_SUCCESS) {
-        return NETNOX_RETURN_FAILED;
-    }
-    if(netnox_ssh_payload_append_string(h_input, &h_input_len, (uint32_t)sizeof(h_input),
-                                        host_key_blob,
-                                        host_key_blob_len) != NETNOX_RETURN_SUCCESS) {
-        return NETNOX_RETURN_FAILED;
-    }
-    if(netnox_ssh_payload_append_string(h_input, &h_input_len, (uint32_t)sizeof(h_input),
-                                        client_pub,
-                                        client_pub_len) != NETNOX_RETURN_SUCCESS) {
-        return NETNOX_RETURN_FAILED;
-    }
-    if(netnox_ssh_payload_append_string(h_input, &h_input_len, (uint32_t)sizeof(h_input),
-                                        server_pub,
-                                        server_pub_len) != NETNOX_RETURN_SUCCESS) {
-        return NETNOX_RETURN_FAILED;
-    }
-    if(netnox_ssh_buf_append_mpint_be(h_input, &h_input_len, (uint32_t)sizeof(h_input),
-                                      shared_secret_raw,
-                                      shared_secret_raw_len) != NETNOX_RETURN_SUCCESS) {
-        return NETNOX_RETURN_FAILED;
-    }
-
-    noxrc = noxtls_sha_init(&sha_ctx, NOXTLS_HASH_SHA_256);
-    if(noxrc != NOXTLS_RETURN_SUCCESS) {
-        return NETNOX_RETURN_FAILED;
-    }
-    noxrc = noxtls_sha_update(&sha_ctx, h_input, h_input_len);
-    if(noxrc != NOXTLS_RETURN_SUCCESS) {
-        return NETNOX_RETURN_FAILED;
-    }
-    noxrc = noxtls_sha_finish(&sha_ctx, out_hash);
-    if(noxrc != NOXTLS_RETURN_SUCCESS) {
-        return NETNOX_RETURN_FAILED;
-    }
-
-    return NETNOX_RETURN_SUCCESS;
-}
-
-/**
- * @brief Derive one SSH key block using RFC 4253 section 7.2.
- * @internal
- *
- * RFC 4253: "Initial IV client to server: HASH(K || H || \"A\" || session_id)"
- * and similarly B,C,D,E,F, where K is mpint. We therefore use mpint(K) by default.
- * Compatibility toggle: set NETNOX_SSH_KEY_DERIV_MPINT=0 to force raw 32-byte K.
- * Extension: subsequent = HASH(K || H || all output so far).
- */
-static netnox_return_t netnox_ssh_derive_key_block(netnox_ssh_client_t * client,
-                                                   uint8_t selector,
-                                                   uint8_t * out,
-                                                   uint32_t out_len)
-{
-    uint8_t seed[1024];
-    uint32_t seed_len = 0u;
-    uint8_t digest[32];
-    noxtls_sha_ctx_t sha_ctx;
-    noxtls_return_t noxrc = NOXTLS_RETURN_FAILED;
-    uint32_t produced = 0u;
-    uint32_t take = 0u;
-    int use_mpint = 1;
-    uint8_t k_enc[4u + 33u];
+    uint8_t k_enc[NETNOX_SSH_KEX_K_ENC_MAX];
     uint32_t k_enc_len = 0u;
-    if(client == NULL || out == NULL || out_len == 0u || client->session_id_len == 0u) {
+    uint32_t c2s_key_len = 0u;
+    uint32_t s2c_key_len = 0u;
+    netnox_return_t rc = NETNOX_RETURN_FAILED;
+
+    if(client == NULL || neg == NULL || client->session_id_len == 0u || client->kex_k_enc_len == 0u ||
+       client->kex_k_enc_len > (uint32_t)sizeof(k_enc)) {
         return NETNOX_RETURN_BAD_PARAM;
     }
-
+    c2s_key_len = noxssh_cipher_key_len(neg->c2s_cipher);
+    s2c_key_len = noxssh_cipher_key_len(neg->s2c_cipher);
+    if(c2s_key_len == 0u || s2c_key_len == 0u ||
+       c2s_key_len > (uint32_t)sizeof(client->c2s_key) || s2c_key_len > (uint32_t)sizeof(client->s2c_key)) {
+        return NETNOX_RETURN_BAD_PARAM;
+    }
+    memcpy(k_enc, client->kex_k_enc, client->kex_k_enc_len);
+    k_enc_len = client->kex_k_enc_len;
     {
+        /* Compatibility toggle for non-RFC peers: raw 32-byte K for curve25519 key derivation. */
         const char * env = getenv("NETNOX_SSH_KEY_DERIV_MPINT");
-        if(env != NULL && env[0] == '0' && env[1] == '\0') {
-            use_mpint = 0;
-            SSH_DEBUG("key derivation: using raw K for key block (NETNOX_SSH_KEY_DERIV_MPINT=0)");
-        } else {
-            SSH_DEBUG("key derivation: using mpint(K) for key block");
-        }
-    }
-
-    if(use_mpint) {
-        if(netnox_ssh_buf_append_mpint_be(k_enc, &k_enc_len, (uint32_t)sizeof(k_enc),
-                                          client->shared_secret_raw,
-                                          (uint32_t)sizeof(client->shared_secret_raw)) != NETNOX_RETURN_SUCCESS) {
-            return NETNOX_RETURN_FAILED;
-        }
-        if(netnox_ssh_buf_append(seed, &seed_len, (uint32_t)sizeof(seed), k_enc, k_enc_len) != NETNOX_RETURN_SUCCESS) {
-            return NETNOX_RETURN_FAILED;
-        }
-    } else {
-        /* Compatibility fallback for non-RFC peers: raw 32-byte K for key block. */
-        if(netnox_ssh_buf_append(seed, &seed_len, (uint32_t)sizeof(seed),
-                                 client->shared_secret_raw,
-                                 (uint32_t)sizeof(client->shared_secret_raw)) != NETNOX_RETURN_SUCCESS) {
-            return NETNOX_RETURN_FAILED;
-        }
-    }
-    if(netnox_ssh_buf_append(seed, &seed_len, (uint32_t)sizeof(seed),
-                             client->session_id, client->session_id_len) != NETNOX_RETURN_SUCCESS) {
-        return NETNOX_RETURN_FAILED;
-    }
-    if(netnox_ssh_buf_append(seed, &seed_len, (uint32_t)sizeof(seed), &selector, 1u) != NETNOX_RETURN_SUCCESS) {
-        return NETNOX_RETURN_FAILED;
-    }
-    if(netnox_ssh_buf_append(seed, &seed_len, (uint32_t)sizeof(seed),
-                             client->session_id, client->session_id_len) != NETNOX_RETURN_SUCCESS) {
-        return NETNOX_RETURN_FAILED;
-    }
-
-    noxrc = noxtls_sha_init(&sha_ctx, NOXTLS_HASH_SHA_256);
-    if(noxrc != NOXTLS_RETURN_SUCCESS) {
-        return NETNOX_RETURN_FAILED;
-    }
-    noxrc = noxtls_sha_update(&sha_ctx, seed, seed_len);
-    if(noxrc != NOXTLS_RETURN_SUCCESS) {
-        return NETNOX_RETURN_FAILED;
-    }
-    noxrc = noxtls_sha_finish(&sha_ctx, digest);
-    if(noxrc != NOXTLS_RETURN_SUCCESS) {
-        return NETNOX_RETURN_FAILED;
-    }
-
-    take = (out_len < (uint32_t)sizeof(digest)) ? out_len : (uint32_t)sizeof(digest);
-    memcpy(out, digest, take);
-    produced = take;
-
-    while(produced < out_len) {
-        uint8_t cont_in[2048];
-        uint32_t cont_len = 0u;
-
-        if(use_mpint) {
-            k_enc_len = 0u;
-            if(netnox_ssh_buf_append_mpint_be(k_enc, &k_enc_len, (uint32_t)sizeof(k_enc),
-                                              client->shared_secret_raw,
-                                              (uint32_t)sizeof(client->shared_secret_raw)) != NETNOX_RETURN_SUCCESS) {
-                return NETNOX_RETURN_FAILED;
-            }
-            if(netnox_ssh_buf_append(cont_in, &cont_len, (uint32_t)sizeof(cont_in), k_enc, k_enc_len) != NETNOX_RETURN_SUCCESS) {
-                return NETNOX_RETURN_FAILED;
-            }
-        } else {
-            if(netnox_ssh_buf_append(cont_in, &cont_len, (uint32_t)sizeof(cont_in),
-                                    client->shared_secret_raw,
-                                    (uint32_t)sizeof(client->shared_secret_raw)) != NETNOX_RETURN_SUCCESS) {
+        if(env != NULL && env[0] == '0' && env[1] == '\0' && neg->kex == NOXSSH_KEX_CURVE25519_SHA256) {
+            SSH_DEBUG("key derivation: using raw K (NETNOX_SSH_KEY_DERIV_MPINT=0)");
+            if(noxssh_kex_k_enc_to_raw32(neg->kex, k_enc, &k_enc_len) != NETNOX_RETURN_SUCCESS) {
+                noxssh_secure_zero(k_enc, sizeof(k_enc));
                 return NETNOX_RETURN_FAILED;
             }
         }
-        if(netnox_ssh_buf_append(cont_in, &cont_len, (uint32_t)sizeof(cont_in),
-                                client->session_id, client->session_id_len) != NETNOX_RETURN_SUCCESS) {
-            return NETNOX_RETURN_FAILED;
-        }
-        if(netnox_ssh_buf_append(cont_in, &cont_len, (uint32_t)sizeof(cont_in), out, produced) != NETNOX_RETURN_SUCCESS) {
-            return NETNOX_RETURN_FAILED;
-        }
-
-        noxrc = noxtls_sha_init(&sha_ctx, NOXTLS_HASH_SHA_256);
-        if(noxrc != NOXTLS_RETURN_SUCCESS) {
-            return NETNOX_RETURN_FAILED;
-        }
-        noxrc = noxtls_sha_update(&sha_ctx, cont_in, cont_len);
-        if(noxrc != NOXTLS_RETURN_SUCCESS) {
-            return NETNOX_RETURN_FAILED;
-        }
-        noxrc = noxtls_sha_finish(&sha_ctx, digest);
-        if(noxrc != NOXTLS_RETURN_SUCCESS) {
-            return NETNOX_RETURN_FAILED;
-        }
-
-        take = (out_len - produced) < (uint32_t)sizeof(digest) ? (out_len - produced) : (uint32_t)sizeof(digest);
-        memcpy(out + produced, digest, take);
-        produced += take;
     }
 
-    return NETNOX_RETURN_SUCCESS;
-}
-
-/**
- * @brief Derive initial IV, cipher, and MAC key material after NEWKEYS.
- * @internal
- */
-static netnox_return_t netnox_ssh_derive_transport_keys(netnox_ssh_client_t * client)
-{
-    if(client == NULL || client->session_id_len == 0u) {
-        return NETNOX_RETURN_BAD_PARAM;
+    noxssh_secure_zero(client->c2s_key, sizeof(client->c2s_key));
+    noxssh_secure_zero(client->s2c_key, sizeof(client->s2c_key));
+    if(noxssh_kex_derive_key(k_enc, k_enc_len, client->exchange_hash, client->session_id, client->session_id_len,
+                             (uint8_t)'A', client->c2s_iv, (uint32_t)sizeof(client->c2s_iv)) == NETNOX_RETURN_SUCCESS &&
+       noxssh_kex_derive_key(k_enc, k_enc_len, client->exchange_hash, client->session_id, client->session_id_len,
+                             (uint8_t)'B', client->s2c_iv, (uint32_t)sizeof(client->s2c_iv)) == NETNOX_RETURN_SUCCESS &&
+       noxssh_kex_derive_key(k_enc, k_enc_len, client->exchange_hash, client->session_id, client->session_id_len,
+                             (uint8_t)'C', client->c2s_key, c2s_key_len) == NETNOX_RETURN_SUCCESS &&
+       noxssh_kex_derive_key(k_enc, k_enc_len, client->exchange_hash, client->session_id, client->session_id_len,
+                             (uint8_t)'D', client->s2c_key, s2c_key_len) == NETNOX_RETURN_SUCCESS &&
+       noxssh_kex_derive_key(k_enc, k_enc_len, client->exchange_hash, client->session_id, client->session_id_len,
+                             (uint8_t)'E', client->c2s_mac_key, (uint32_t)sizeof(client->c2s_mac_key)) == NETNOX_RETURN_SUCCESS &&
+       noxssh_kex_derive_key(k_enc, k_enc_len, client->exchange_hash, client->session_id, client->session_id_len,
+                             (uint8_t)'F', client->s2c_mac_key, (uint32_t)sizeof(client->s2c_mac_key)) == NETNOX_RETURN_SUCCESS) {
+        rc = NETNOX_RETURN_SUCCESS;
     }
-    if(netnox_ssh_derive_key_block(client, (uint8_t)'A', client->c2s_iv, (uint32_t)sizeof(client->c2s_iv)) != NETNOX_RETURN_SUCCESS) {
+    noxssh_secure_zero(k_enc, sizeof(k_enc));
+    noxssh_secure_zero(client->kex_k_enc, sizeof(client->kex_k_enc));
+    client->kex_k_enc_len = 0u;
+    if(rc != NETNOX_RETURN_SUCCESS) {
         return NETNOX_RETURN_FAILED;
     }
-    if(netnox_ssh_derive_key_block(client, (uint8_t)'B', client->s2c_iv, (uint32_t)sizeof(client->s2c_iv)) != NETNOX_RETURN_SUCCESS) {
-        return NETNOX_RETURN_FAILED;
-    }
-    if(netnox_ssh_derive_key_block(client, (uint8_t)'C', client->c2s_key, (uint32_t)sizeof(client->c2s_key)) != NETNOX_RETURN_SUCCESS) {
-        return NETNOX_RETURN_FAILED;
-    }
-    if(netnox_ssh_derive_key_block(client, (uint8_t)'D', client->s2c_key, (uint32_t)sizeof(client->s2c_key)) != NETNOX_RETURN_SUCCESS) {
-        return NETNOX_RETURN_FAILED;
-    }
-    if(netnox_ssh_derive_key_block(client, (uint8_t)'E', client->c2s_mac_key, (uint32_t)sizeof(client->c2s_mac_key)) != NETNOX_RETURN_SUCCESS) {
-        return NETNOX_RETURN_FAILED;
-    }
-    if(netnox_ssh_derive_key_block(client, (uint8_t)'F', client->s2c_mac_key, (uint32_t)sizeof(client->s2c_mac_key)) != NETNOX_RETURN_SUCCESS) {
-        return NETNOX_RETURN_FAILED;
-    }
+    client->c2s_cipher = (uint8_t)neg->c2s_cipher;
+    client->s2c_cipher = (uint8_t)neg->s2c_cipher;
     memcpy(client->c2s_counter, client->c2s_iv, NETNOX_SSH_AES_BLOCK_LEN);
     memcpy(client->s2c_counter, client->s2c_iv, NETNOX_SSH_AES_BLOCK_LEN);
-    /* Debug: dump first bytes of derived material for comparison with other implementations. */
-    netnox_ssh_debug_hex("session_id (H)", client->session_id, client->session_id_len);
-    netnox_ssh_debug_hex("c2s_iv", client->c2s_iv, (uint32_t)sizeof(client->c2s_iv));
-    netnox_ssh_debug_hex("c2s_key", client->c2s_key, (uint32_t)sizeof(client->c2s_key));
-    netnox_ssh_debug_hex("c2s_mac_key", client->c2s_mac_key, (uint32_t)sizeof(client->c2s_mac_key));
-    netnox_ssh_debug_hex("s2c_iv", client->s2c_iv, (uint32_t)sizeof(client->s2c_iv));
-    netnox_ssh_debug_hex("s2c_key", client->s2c_key, (uint32_t)sizeof(client->s2c_key));
-
+    netnox_ssh_debug_hex("session_id", client->session_id, client->session_id_len);
+    netnox_ssh_debug_hex("exchange hash (H)", client->exchange_hash, (uint32_t)sizeof(client->exchange_hash));
     return NETNOX_RETURN_SUCCESS;
 }
 
-/**
- * @brief Perform curve25519 ECDH key exchange messages and NEWKEYS exchange.
- * @internal
- */
-static netnox_return_t netnox_ssh_perform_curve25519_kex(netnox_ssh_client_t * client)
+/** @brief NoxTLS AES key size selector for a negotiated cipher. */
+static noxtls_aes_type_t netnox_ssh_aes_type(uint8_t cipher)
 {
-    uint8_t priv[32];
-    uint8_t pub_c[32];
-    uint8_t shared_raw[32];
-    uint8_t kex_init_payload[128];
-    uint32_t kex_init_payload_len = 0u;
-    uint8_t reply_payload[2048];
+    return (cipher == (uint8_t)NOXSSH_CIPHER_AES256_CTR) ? NOXTLS_AES_256_BIT : NOXTLS_AES_128_BIT;
+}
+
+/**
+ * @brief Run one key exchange after the KEXINIT payloads are known (initial or rekey).
+ * @internal
+ *
+ * Sends SSH_MSG_KEX_ECDH_INIT / SSH_MSG_KEX_HYBRID_INIT, verifies the server's
+ * signature over H with the negotiated host key algorithm, exchanges NEWKEYS
+ * and activates the new keys. session_id is set by the first exchange only.
+ */
+static netnox_return_t netnox_ssh_perform_kex(netnox_ssh_client_t * client)
+{
+    netnox_ssh_negotiated_t neg;
+    noxssh_kex_client_state_t kex_state;
+    uint8_t q_c[NOXSSH_KEX_CLIENT_INIT_MAX];
+    uint32_t q_c_len = 0u;
+    uint8_t init_payload[16u + NOXSSH_KEX_CLIENT_INIT_MAX];
+    uint32_t init_payload_len = 0u;
+    uint8_t reply_payload[64u + NETNOX_SSH_MAX_HOST_KEY_BLOB_LEN + NOXSSH_KEX_SERVER_REPLY_MAX + 1024u];
     uint32_t reply_payload_len = 0u;
     uint32_t off = 1u;
     const uint8_t * host_key_blob = NULL;
     uint32_t host_key_blob_len = 0u;
-    const uint8_t * pub_s = NULL;
-    uint32_t pub_s_len = 0u;
+    const uint8_t * q_s = NULL;
+    uint32_t q_s_len = 0u;
     const uint8_t * sig_h = NULL;
     uint32_t sig_h_len = 0u;
+    uint8_t h[NETNOX_SSH_KEX_HASH_LEN];
     uint8_t newkeys_payload[1];
 
     if(client == NULL || client->kexinit_exchanged == 0u) {
         return NETNOX_RETURN_BAD_PARAM;
     }
+    if(netnox_ssh_negotiate_algorithms(client, &neg) != NETNOX_RETURN_SUCCESS) {
+        return NETNOX_RETURN_FAILED;
+    }
+    if(client->first_kex_done == 0u) {
+        client->kex_strict = neg.strict;
+    }
+    client->kex_in_progress = 1u;
 
-    if(noxtls_x25519_generate_key(priv, pub_c) != NOXTLS_RETURN_SUCCESS) {
+    if(noxssh_kex_client_init(&kex_state, neg.kex, q_c, (uint32_t)sizeof(q_c), &q_c_len) != NETNOX_RETURN_SUCCESS) {
+        SSH_DEBUG("kex: ephemeral key generation failed for %s", noxssh_kex_alg_name(neg.kex));
+        client->kex_in_progress = 0u;
+        return NETNOX_RETURN_FAILED;
+    }
+    if(netnox_ssh_payload_append_u8(init_payload, &init_payload_len, (uint32_t)sizeof(init_payload),
+                                    NETNOX_SSH_MSG_KEX_ECDH_INIT) != NETNOX_RETURN_SUCCESS ||
+       netnox_ssh_payload_append_string(init_payload, &init_payload_len, (uint32_t)sizeof(init_payload),
+                                        q_c, q_c_len) != NETNOX_RETURN_SUCCESS ||
+       netnox_ssh_send_packet(client, init_payload, init_payload_len) != NETNOX_RETURN_SUCCESS) {
+        noxssh_kex_client_abort(&kex_state);
+        client->kex_in_progress = 0u;
         return NETNOX_RETURN_FAILED;
     }
 
-    if(netnox_ssh_payload_append_u8(kex_init_payload,
-                                    &kex_init_payload_len,
-                                    (uint32_t)sizeof(kex_init_payload),
-                                    NETNOX_SSH_MSG_KEX_ECDH_INIT) != NETNOX_RETURN_SUCCESS) {
-        return NETNOX_RETURN_FAILED;
-    }
-    if(netnox_ssh_payload_append_string(kex_init_payload,
-                                        &kex_init_payload_len,
-                                        (uint32_t)sizeof(kex_init_payload),
-                                        pub_c,
-                                        (uint32_t)sizeof(pub_c)) != NETNOX_RETURN_SUCCESS) {
-        return NETNOX_RETURN_FAILED;
-    }
-    if(netnox_ssh_send_packet(client, kex_init_payload, kex_init_payload_len) != NETNOX_RETURN_SUCCESS) {
+    if(netnox_ssh_wait_for_message(client, NETNOX_SSH_MSG_KEX_ECDH_REPLY, 0xFFu,
+                                   reply_payload, (uint32_t)sizeof(reply_payload),
+                                   &reply_payload_len) != NETNOX_RETURN_SUCCESS ||
+       reply_payload_len == 0u || reply_payload[0] != NETNOX_SSH_MSG_KEX_ECDH_REPLY ||
+       netnox_ssh_payload_read_string_view(reply_payload, reply_payload_len, &off, &host_key_blob, &host_key_blob_len) != NETNOX_RETURN_SUCCESS ||
+       netnox_ssh_payload_read_string_view(reply_payload, reply_payload_len, &off, &q_s, &q_s_len) != NETNOX_RETURN_SUCCESS ||
+       netnox_ssh_payload_read_string_view(reply_payload, reply_payload_len, &off, &sig_h, &sig_h_len) != NETNOX_RETURN_SUCCESS ||
+       sig_h_len == 0u || host_key_blob_len == 0u || host_key_blob_len > NETNOX_SSH_MAX_HOST_KEY_BLOB_LEN) {
+        SSH_DEBUG("kex: missing or malformed KEX reply");
+        noxssh_kex_client_abort(&kex_state);
+        client->kex_in_progress = 0u;
         return NETNOX_RETURN_FAILED;
     }
 
-    if(netnox_ssh_wait_for_message(client,
-                                   NETNOX_SSH_MSG_KEX_ECDH_REPLY,
-                                   0xFFu,
-                                   reply_payload,
-                                   (uint32_t)sizeof(reply_payload),
-                                   &reply_payload_len) != NETNOX_RETURN_SUCCESS) {
+    /* A rekey must present the host key that was verified for this connection. */
+    if(client->first_kex_done != 0u &&
+       (host_key_blob_len != client->server_host_key_blob_len ||
+        memcmp(host_key_blob, client->server_host_key_blob, host_key_blob_len) != 0)) {
+        SSH_DEBUG("kex: server host key changed during rekey");
+        noxssh_kex_client_abort(&kex_state);
+        client->kex_in_progress = 0u;
         return NETNOX_RETURN_FAILED;
     }
-    if(reply_payload_len == 0u || reply_payload[0] != NETNOX_SSH_MSG_KEX_ECDH_REPLY) {
-        return NETNOX_RETURN_FAILED;
-    }
-    if(netnox_ssh_payload_read_string_view(reply_payload, reply_payload_len, &off, &host_key_blob, &host_key_blob_len) != NETNOX_RETURN_SUCCESS) {
-        return NETNOX_RETURN_FAILED;
-    }
-    if(netnox_ssh_payload_read_string_view(reply_payload, reply_payload_len, &off, &pub_s, &pub_s_len) != NETNOX_RETURN_SUCCESS) {
-        return NETNOX_RETURN_FAILED;
-    }
-    if(netnox_ssh_payload_read_string_view(reply_payload, reply_payload_len, &off, &sig_h, &sig_h_len) != NETNOX_RETURN_SUCCESS) {
-        return NETNOX_RETURN_FAILED;
-    }
-    if(sig_h_len == 0u || pub_s_len != 32u) {
-        return NETNOX_RETURN_FAILED;
-    }
-    if(host_key_blob_len == 0u || host_key_blob_len > NETNOX_SSH_MAX_HOST_KEY_BLOB_LEN) {
-        return NETNOX_RETURN_FAILED;
-    }
-    memcpy(client->server_host_key_blob, host_key_blob, host_key_blob_len);
-    client->server_host_key_blob_len = host_key_blob_len;
-    if(netnox_ssh_sha256(host_key_blob,
-                         host_key_blob_len,
-                         client->server_host_key_fingerprint) != NETNOX_RETURN_SUCCESS) {
-        return NETNOX_RETURN_FAILED;
-    }
-    client->server_host_key_ready = 1u;
-    if(noxtls_x25519_shared_secret(priv, pub_s, shared_raw) != NOXTLS_RETURN_SUCCESS) {
-        return NETNOX_RETURN_FAILED;
-    }
-    if(netnox_ssh_compute_exchange_hash(client,
-                                        host_key_blob,
-                                        host_key_blob_len,
-                                        pub_c,
-                                        (uint32_t)sizeof(pub_c),
-                                        pub_s,
-                                        pub_s_len,
-                                        shared_raw,
-                                        (uint32_t)sizeof(shared_raw),
-                                        client->session_id) != NETNOX_RETURN_SUCCESS) {
-        return NETNOX_RETURN_FAILED;
-    }
-    if(netnox_ssh_verify_server_host_key_signature(host_key_blob,
-                                                   host_key_blob_len,
-                                                   sig_h,
-                                                   sig_h_len,
-                                                   client->session_id,
-                                                   32u) != NETNOX_RETURN_SUCCESS) {
-        return NETNOX_RETURN_FAILED;
-    }
-    client->session_id_len = 32u;
-    memcpy(client->shared_secret_raw, shared_raw, sizeof(shared_raw));
 
-    /* Optional: dump KEX inputs to JSON for comparison with scripts/ref_ssh_keys.py */
-    if(getenv("NETNOX_SSH_DUMP_KEYS") != NULL) {
-        const char * dump_path = getenv("NOXSSH_DUMP_FILE");
-        if(dump_path == NULL || dump_path[0] == '\0') {
-            dump_path = "noxssh_kex_dump.json";
+    if(noxssh_kex_client_finish(&kex_state, q_s, q_s_len,
+                                client->kex_k_enc, (uint32_t)sizeof(client->kex_k_enc),
+                                &client->kex_k_enc_len) != NETNOX_RETURN_SUCCESS) {
+        SSH_DEBUG("kex: invalid server KEX value for %s (len=%u)", noxssh_kex_alg_name(neg.kex), (unsigned)q_s_len);
+        client->kex_in_progress = 0u;
+        return NETNOX_RETURN_FAILED;
+    }
+    if(noxssh_kex_exchange_hash(client->client_ident, client->server_ident,
+                                client->kexinit_client_payload, client->kexinit_client_payload_len,
+                                client->kexinit_server_payload, client->kexinit_server_payload_len,
+                                host_key_blob, host_key_blob_len,
+                                q_c, q_c_len, q_s, q_s_len,
+                                client->kex_k_enc, client->kex_k_enc_len, h) != NETNOX_RETURN_SUCCESS ||
+       netnox_ssh_verify_server_host_key_signature(neg.host_key_alg, host_key_blob, host_key_blob_len,
+                                                   sig_h, sig_h_len, h, (uint32_t)sizeof(h)) != NETNOX_RETURN_SUCCESS) {
+        SSH_DEBUG("kex: exchange hash signature verification failed");
+        noxssh_secure_zero(client->kex_k_enc, sizeof(client->kex_k_enc));
+        client->kex_k_enc_len = 0u;
+        client->kex_in_progress = 0u;
+        return NETNOX_RETURN_FAILED;
+    }
+
+    if(client->first_kex_done == 0u) {
+        memcpy(client->server_host_key_blob, host_key_blob, host_key_blob_len);
+        client->server_host_key_blob_len = host_key_blob_len;
+        if(netnox_ssh_sha256(host_key_blob, host_key_blob_len, client->server_host_key_fingerprint) != NETNOX_RETURN_SUCCESS) {
+            client->kex_in_progress = 0u;
+            return NETNOX_RETURN_FAILED;
         }
-        FILE * dump_f = fopen(dump_path, "w");
-        if(dump_f == NULL && strcmp(dump_path, "noxssh_kex_dump.json") != 0) {
-            SSH_DEBUG("failed to create %s (check path/write permission), trying default", dump_path);
-            dump_path = "noxssh_kex_dump.json";
-            dump_f = fopen(dump_path, "w");
-        }
-        if(dump_f == NULL) {
-            SSH_DEBUG("failed to create %s (check path/write permission)", dump_path);
-        } else {
-            uint32_t i = 0u;
-            fprintf(dump_f, "{\n  \"client_ident\": \"");
-            for(i = 0u; client->client_ident[i] != '\0'; i++) {
-                (void)fprintf(dump_f, "%02x", (unsigned)(unsigned char)client->client_ident[i]);
-            }
-            fprintf(dump_f, "\",\n  \"server_ident\": \"");
-            for(i = 0u; client->server_ident[i] != '\0'; i++) {
-                (void)fprintf(dump_f, "%02x", (unsigned)(unsigned char)client->server_ident[i]);
-            }
-            fprintf(dump_f, "\",\n  \"kexinit_client_payload\": \"");
-            for(i = 0u; i < client->kexinit_client_payload_len; i++) {
-                (void)fprintf(dump_f, "%02x", (unsigned)client->kexinit_client_payload[i]);
-            }
-            fprintf(dump_f, "\",\n  \"kexinit_server_payload\": \"");
-            for(i = 0u; i < client->kexinit_server_payload_len; i++) {
-                (void)fprintf(dump_f, "%02x", (unsigned)client->kexinit_server_payload[i]);
-            }
-            fprintf(dump_f, "\",\n  \"host_key_blob\": \"");
-            for(i = 0u; i < host_key_blob_len; i++) {
-                (void)fprintf(dump_f, "%02x", (unsigned)host_key_blob[i]);
-            }
-            fprintf(dump_f, "\",\n  \"client_pub\": \"");
-            for(i = 0u; i < (uint32_t)sizeof(pub_c); i++) {
-                (void)fprintf(dump_f, "%02x", (unsigned)pub_c[i]);
-            }
-            fprintf(dump_f, "\",\n  \"server_pub\": \"");
-            for(i = 0u; i < pub_s_len; i++) {
-                (void)fprintf(dump_f, "%02x", (unsigned)pub_s[i]);
-            }
-            fprintf(dump_f, "\",\n  \"shared_secret_raw\": \"");
-            for(i = 0u; i < (uint32_t)sizeof(shared_raw); i++) {
-                (void)fprintf(dump_f, "%02x", (unsigned)shared_raw[i]);
-            }
-            fprintf(dump_f, "\"\n}\n");
-            (void)fclose(dump_f);
-            SSH_DEBUG("dumped KEX inputs to %s (run: python scripts/ref_ssh_keys.py %s)", dump_path, dump_path);
-        }
+        client->server_host_key_ready = 1u;
+        /* RFC 4253 section 7.2: the session identifier is H of the first exchange and never changes. */
+        memcpy(client->session_id, h, sizeof(h));
+        client->session_id_len = (uint8_t)sizeof(h);
+        (void)netnox_ssh_copy_string(client->host_key_alg, (uint16_t)sizeof(client->host_key_alg), neg.host_key_alg);
     }
+    memcpy(client->exchange_hash, h, sizeof(h));
 
     newkeys_payload[0] = NETNOX_SSH_MSG_NEWKEYS;
     if(netnox_ssh_send_packet(client, newkeys_payload, 1u) != NETNOX_RETURN_SUCCESS) {
+        client->kex_in_progress = 0u;
         return NETNOX_RETURN_FAILED;
     }
-    if(netnox_ssh_wait_for_message(client,
-                                   NETNOX_SSH_MSG_NEWKEYS,
-                                   0xFFu,
-                                   reply_payload,
-                                   (uint32_t)sizeof(reply_payload),
-                                   &reply_payload_len) != NETNOX_RETURN_SUCCESS) {
+    if(client->kex_strict != 0u) {
+        client->send_seq = 0u; /* strict KEX: sequence numbers restart after every NEWKEYS */
+    }
+    if(netnox_ssh_wait_for_message(client, NETNOX_SSH_MSG_NEWKEYS, 0xFFu,
+                                   reply_payload, (uint32_t)sizeof(reply_payload),
+                                   &reply_payload_len) != NETNOX_RETURN_SUCCESS ||
+       reply_payload_len != 1u || reply_payload[0] != NETNOX_SSH_MSG_NEWKEYS) {
+        client->kex_in_progress = 0u;
         return NETNOX_RETURN_FAILED;
     }
-    if(reply_payload_len == 0u || reply_payload[0] != NETNOX_SSH_MSG_NEWKEYS) {
+    if(client->kex_strict != 0u) {
+        client->recv_seq = 0u;
+    }
+    if(netnox_ssh_derive_transport_keys(client, &neg) != NETNOX_RETURN_SUCCESS) {
+        client->kex_in_progress = 0u;
         return NETNOX_RETURN_FAILED;
     }
 
-    if(netnox_ssh_derive_transport_keys(client) != NETNOX_RETURN_SUCCESS) {
-        return NETNOX_RETURN_FAILED;
-    }
-
+    client->kex_alg = (uint8_t)neg.kex;
+    client->first_kex_done = 1u;
     client->key_exchange_complete = 1u;
+    client->kex_in_progress = 0u;
     return NETNOX_RETURN_SUCCESS;
 }
 
@@ -1432,21 +1149,25 @@ static netnox_return_t netnox_ssh_perform_curve25519_kex(netnox_ssh_client_t * c
  * @brief Build SSH_MSG_KEXINIT payload bytes.
  * @internal
  *
- * @param payload Output payload buffer.
- * @param payload_len In/out payload length.
- * @param payload_max Output capacity.
- *
- * @return NETNOX_RETURN_SUCCESS on success, NETNOX_RETURN_FAILED on format/space errors.
+ * The KEX list is the caller's preference, plus the strict KEX marker in the
+ * initial KEXINIT (Terrapin mitigation, ignored by peers that do not know it).
  */
-static netnox_return_t netnox_ssh_build_kexinit_payload(uint8_t * payload,
+static netnox_return_t netnox_ssh_build_kexinit_payload(const netnox_ssh_client_t * client,
+                                                        uint8_t * payload,
                                                         uint32_t * payload_len,
                                                         uint32_t payload_max)
 {
-    uint32_t i = 0u;
+    char kex_list[NETNOX_SSH_MAX_ALG_LIST_LEN + 64u];
     netnox_return_t rc = NETNOX_RETURN_SUCCESS;
 
-    if(payload == NULL || payload_len == NULL || payload_max < (1u + NETNOX_SSH_KEXINIT_COOKIE_LEN)) {
+    if(client == NULL || payload == NULL || payload_len == NULL || payload_max < (1u + NETNOX_SSH_KEXINIT_COOKIE_LEN)) {
         return NETNOX_RETURN_BAD_PARAM;
+    }
+    if(snprintf(kex_list, sizeof(kex_list), "%s%s%s",
+                client->kex_alg_list,
+                (client->first_kex_done == 0u) ? "," : "",
+                (client->first_kex_done == 0u) ? NOXSSH_KEX_STRICT_CLIENT : "") >= (int)sizeof(kex_list)) {
+        return NETNOX_RETURN_FAILED;
     }
 
     payload[0] = NETNOX_SSH_MSG_KEXINIT;
@@ -1455,7 +1176,7 @@ static netnox_return_t netnox_ssh_build_kexinit_payload(uint8_t * payload,
     netnox_ssh_fill_random(&payload[*payload_len], NETNOX_SSH_KEXINIT_COOKIE_LEN);
     *payload_len += NETNOX_SSH_KEXINIT_COOKIE_LEN;
 
-    rc = netnox_ssh_payload_append_namelist(payload, payload_len, payload_max, NETNOX_SSH_KEX_ALG_LIST);
+    rc = netnox_ssh_payload_append_namelist(payload, payload_len, payload_max, kex_list);
     if(rc != NETNOX_RETURN_SUCCESS) { return NETNOX_RETURN_FAILED; }
     rc = netnox_ssh_payload_append_namelist(payload, payload_len, payload_max, NETNOX_SSH_HOST_KEY_ALG_LIST);
     if(rc != NETNOX_RETURN_SUCCESS) { return NETNOX_RETURN_FAILED; }
@@ -1484,10 +1205,6 @@ static netnox_return_t netnox_ssh_build_kexinit_payload(uint8_t * payload,
     *payload_len += 1u;
     netnox_ssh_write_u32_be(&payload[*payload_len], 0u); /* reserved */
     *payload_len += 4u;
-
-    for(i = 0u; i < *payload_len; i++) {
-        (void)payload[i];
-    }
     return NETNOX_RETURN_SUCCESS;
 }
 
@@ -1564,7 +1281,7 @@ static netnox_return_t netnox_ssh_send_packet(netnox_ssh_client_t * client,
                                  plain_len,
                                  client->c2s_counter,
                                  enc,
-                                 NOXTLS_AES_128_BIT);
+                                 netnox_ssh_aes_type(client->c2s_cipher));
         if(aes_rc != NOXTLS_RETURN_SUCCESS) {
             SSH_DEBUG("send_packet(enc): AES encrypt failed");
             return NETNOX_RETURN_FAILED;
@@ -1689,7 +1406,7 @@ static netnox_return_t netnox_ssh_recv_packet(netnox_ssh_client_t * client,
                                  NETNOX_SSH_AES_BLOCK_LEN,
                                  client->s2c_counter,
                                  plain,
-                                 NOXTLS_AES_128_BIT);
+                                 netnox_ssh_aes_type(client->s2c_cipher));
         if(aes_rc != NOXTLS_RETURN_SUCCESS) {
             SSH_DEBUG("recv_packet(enc): first block decrypt failed");
             return NETNOX_RETURN_FAILED;
@@ -1714,7 +1431,7 @@ static netnox_return_t netnox_ssh_recv_packet(netnox_ssh_client_t * client,
                                  plain_len - NETNOX_SSH_AES_BLOCK_LEN,
                                  client->s2c_counter,
                                  &plain[NETNOX_SSH_AES_BLOCK_LEN],
-                                 NOXTLS_AES_128_BIT);
+                                 netnox_ssh_aes_type(client->s2c_cipher));
         if(aes_rc != NOXTLS_RETURN_SUCCESS) {
             SSH_DEBUG("recv_packet(enc): second chunk decrypt failed");
             return NETNOX_RETURN_FAILED;
@@ -1738,7 +1455,7 @@ static netnox_return_t netnox_ssh_recv_packet(netnox_ssh_client_t * client,
             SSH_DEBUG("recv_packet(enc): HMAC compute failed");
             return NETNOX_RETURN_FAILED;
         }
-        if(memcmp(mac_input, mac_buf, NETNOX_SSH_MAC_LEN) != 0) {
+        if(noxssh_ct_equal(mac_input, mac_buf, NETNOX_SSH_MAC_LEN) == 0) {
             SSH_DEBUG("recv_packet(enc): MAC verification failed (recv_seq=%u)", (unsigned)client->recv_seq);
             netnox_ssh_debug_hex_full("recv MAC (expected)", mac_input, NETNOX_SSH_MAC_LEN, 32u);
             netnox_ssh_debug_hex_full("recv plain (full for MAC input)", plain, plain_len, 64u);
@@ -1796,12 +1513,172 @@ static netnox_return_t netnox_ssh_recv_packet(netnox_ssh_client_t * client,
 }
 
 /**
- * @brief Exchange SSH_MSG_KEXINIT packets with peer.
+ * @brief Queue a received payload for later delivery to the channel reader.
  * @internal
  *
- * @param client SSH client context after identification exchange.
+ * Used for channel traffic that arrives while the client waits for a different
+ * message (for example data the server sent just before it saw our rekey
+ * KEXINIT), so that it is not lost.
+ */
+static netnox_return_t netnox_ssh_defer_push(netnox_ssh_client_t * client,
+                                             const uint8_t * payload,
+                                             uint32_t payload_len)
+{
+    if(client == NULL || payload == NULL || payload_len == 0u) {
+        return NETNOX_RETURN_BAD_PARAM;
+    }
+    if(client->defer_off >= client->defer_len) {
+        client->defer_off = 0u;
+        client->defer_len = 0u;
+    }
+    if((uint64_t)client->defer_len + 4u + payload_len > (uint64_t)sizeof(client->defer_buf) && client->defer_off > 0u) {
+        memmove(client->defer_buf, &client->defer_buf[client->defer_off], client->defer_len - client->defer_off);
+        client->defer_len -= client->defer_off;
+        client->defer_off = 0u;
+    }
+    if((uint64_t)client->defer_len + 4u + payload_len > (uint64_t)sizeof(client->defer_buf)) {
+        SSH_DEBUG("defer: buffer full (%u bytes queued), cannot hold message %u",
+                  (unsigned)(client->defer_len - client->defer_off), (unsigned)payload[0]);
+        return NETNOX_RETURN_FAILED;
+    }
+    netnox_ssh_write_u32_be(&client->defer_buf[client->defer_len], payload_len);
+    memcpy(&client->defer_buf[client->defer_len + 4u], payload, payload_len);
+    client->defer_len += 4u + payload_len;
+    return NETNOX_RETURN_SUCCESS;
+}
+
+/**
+ * @brief Take the oldest deferred payload.
+ * @internal
  *
- * @return NETNOX_RETURN_SUCCESS on success, NETNOX_RETURN_FAILED on protocol/I/O errors.
+ * @return 1 when a payload was returned, 0 when the queue is empty, -1 on error.
+ */
+static int netnox_ssh_defer_pop(netnox_ssh_client_t * client,
+                                uint8_t * out,
+                                uint32_t out_max,
+                                uint32_t * out_len)
+{
+    uint32_t len = 0u;
+
+    if(client == NULL || out == NULL || out_len == NULL) {
+        return -1;
+    }
+    if(client->defer_off + 4u > client->defer_len) {
+        client->defer_off = 0u;
+        client->defer_len = 0u;
+        return 0;
+    }
+    len = netnox_ssh_read_u32_be(&client->defer_buf[client->defer_off]);
+    if(len > out_max || client->defer_off + 4u + len > client->defer_len) {
+        return -1;
+    }
+    memcpy(out, &client->defer_buf[client->defer_off + 4u], len);
+    *out_len = len;
+    client->defer_off += 4u + len;
+    if(client->defer_off >= client->defer_len) {
+        client->defer_off = 0u;
+        client->defer_len = 0u;
+    }
+    return 1;
+}
+
+/** @brief 1 for SSH connection-protocol channel messages (RFC 4254, numbers 90..127). */
+static int netnox_ssh_is_channel_message(uint8_t msg)
+{
+    return (msg >= NETNOX_SSH_MSG_CHANNEL_OPEN && msg <= 127u) ? 1 : 0;
+}
+
+/**
+ * @brief Handle messages that may arrive at any point of a connection.
+ * @internal
+ *
+ * DISCONNECT ends the connection. IGNORE, DEBUG and UNIMPLEMENTED are consumed
+ * (and are fatal during a strict initial key exchange). Global requests that
+ * want a reply get REQUEST_FAILURE, which is what OpenSSH keepalives expect.
+ * Channel window adjustments update the send window.
+ */
+static netnox_return_t netnox_ssh_handle_transport_message(netnox_ssh_client_t * client,
+                                                           const uint8_t * payload,
+                                                           uint32_t payload_len,
+                                                           int * out_handled)
+{
+    uint32_t off = 1u;
+
+    if(client == NULL || payload == NULL || payload_len == 0u || out_handled == NULL) {
+        return NETNOX_RETURN_BAD_PARAM;
+    }
+    *out_handled = 0;
+
+    switch(payload[0]) {
+    case NETNOX_SSH_MSG_DISCONNECT: {
+        uint32_t reason = 0u;
+        const uint8_t * desc = NULL;
+        uint32_t desc_len = 0u;
+        (void)netnox_ssh_payload_read_u32(payload, payload_len, &off, &reason);
+        (void)netnox_ssh_payload_read_string_view(payload, payload_len, &off, &desc, &desc_len);
+        SSH_DEBUG("peer disconnected: reason %u: %.*s", (unsigned)reason, (int)desc_len,
+                  (desc != NULL) ? (const char *)desc : "");
+        return NETNOX_RETURN_FAILED;
+    }
+    case NETNOX_SSH_MSG_IGNORE:
+    case NETNOX_SSH_MSG_DEBUG:
+    case NETNOX_SSH_MSG_UNIMPLEMENTED:
+        if(client->kex_strict != 0u && client->first_kex_done == 0u) {
+            SSH_DEBUG("strict KEX violation: message %u during initial key exchange", (unsigned)payload[0]);
+            return NETNOX_RETURN_FAILED;
+        }
+        if(payload[0] == NETNOX_SSH_MSG_UNIMPLEMENTED) {
+            uint32_t seq = 0u;
+            (void)netnox_ssh_payload_read_u32(payload, payload_len, &off, &seq);
+            SSH_DEBUG("peer reported packet %u as unimplemented", (unsigned)seq);
+        }
+        *out_handled = 1;
+        return NETNOX_RETURN_SUCCESS;
+    case NETNOX_SSH_MSG_GLOBAL_REQUEST: {
+        const uint8_t * name = NULL;
+        uint32_t name_len = 0u;
+        if(netnox_ssh_payload_read_string_view(payload, payload_len, &off, &name, &name_len) != NETNOX_RETURN_SUCCESS ||
+           off >= payload_len) {
+            return NETNOX_RETURN_FAILED;
+        }
+        SSH_DEBUG2("global request %.*s want_reply=%u", (int)name_len, (const char *)name, (unsigned)payload[off]);
+        if(payload[off] != 0u) {
+            uint8_t rsp[1];
+            rsp[0] = NETNOX_SSH_MSG_REQUEST_FAILURE;
+            if(netnox_ssh_send_packet(client, rsp, 1u) != NETNOX_RETURN_SUCCESS) {
+                return NETNOX_RETURN_FAILED;
+            }
+        }
+        *out_handled = 1;
+        return NETNOX_RETURN_SUCCESS;
+    }
+    case NETNOX_SSH_MSG_CHANNEL_WINDOW_ADJUST: {
+        uint32_t recipient = 0u;
+        uint32_t add = 0u;
+        if(netnox_ssh_payload_read_u32(payload, payload_len, &off, &recipient) != NETNOX_RETURN_SUCCESS ||
+           netnox_ssh_payload_read_u32(payload, payload_len, &off, &add) != NETNOX_RETURN_SUCCESS) {
+            return NETNOX_RETURN_FAILED;
+        }
+        if(client->channel_open != 0u && recipient == client->local_channel_id) {
+            uint64_t sum = (uint64_t)client->remote_window_size + (uint64_t)add;
+            client->remote_window_size = (sum > 0xFFFFFFFFull) ? 0xFFFFFFFFu : (uint32_t)sum;
+            SSH_DEBUG3("window adjust +%u -> %u", (unsigned)add, (unsigned)client->remote_window_size);
+        }
+        *out_handled = 1;
+        return NETNOX_RETURN_SUCCESS;
+    }
+    default:
+        return NETNOX_RETURN_SUCCESS;
+    }
+}
+
+/**
+ * @brief Send our KEXINIT, receive the server's, and run the key exchange.
+ * @internal
+ *
+ * Used for the initial exchange and for client-initiated rekeys. During a
+ * rekey the server may still deliver channel data it sent before seeing our
+ * KEXINIT; that data is deferred for the channel reader.
  */
 static netnox_return_t netnox_ssh_exchange_kexinit(netnox_ssh_client_t * client)
 {
@@ -1809,58 +1686,89 @@ static netnox_return_t netnox_ssh_exchange_kexinit(netnox_ssh_client_t * client)
     uint8_t rx_payload[NETNOX_SSH_MAX_PACKET_LEN];
     uint32_t tx_payload_len = 0u;
     uint32_t rx_payload_len = 0u;
+    uint32_t skipped = 0u;
+    uint32_t before_kexinit = 0u;
 
     if(client == NULL || client->connected == 0u) {
         return NETNOX_RETURN_BAD_PARAM;
     }
-
-    SSH_DEBUG("KEX: building and sending KEXINIT");
-    if(netnox_ssh_build_kexinit_payload(tx_payload,
-                                        &tx_payload_len,
-                                        (uint32_t)sizeof(tx_payload)) != NETNOX_RETURN_SUCCESS) {
-        SSH_DEBUG("KEX: build_kexinit_payload failed");
+    if(client->kex_in_progress != 0u) {
         return NETNOX_RETURN_FAILED;
     }
-    if(tx_payload_len > NETNOX_SSH_MAX_KEXINIT_PAYLOAD_LEN) {
-        SSH_DEBUG("KEX: tx_payload_len too large");
+
+    SSH_DEBUG("KEX: building and sending KEXINIT (offer: %s)", client->kex_alg_list);
+    if(netnox_ssh_build_kexinit_payload(client, tx_payload, &tx_payload_len, (uint32_t)sizeof(tx_payload)) != NETNOX_RETURN_SUCCESS ||
+       tx_payload_len > NETNOX_SSH_MAX_KEXINIT_PAYLOAD_LEN) {
+        SSH_DEBUG("KEX: build_kexinit_payload failed");
         return NETNOX_RETURN_FAILED;
     }
     memcpy(client->kexinit_client_payload, tx_payload, tx_payload_len);
     client->kexinit_client_payload_len = tx_payload_len;
+    client->kexinit_exchanged = 0u;
 
     if(netnox_ssh_send_packet(client, tx_payload, tx_payload_len) != NETNOX_RETURN_SUCCESS) {
         SSH_DEBUG("KEX: send_packet failed");
         return NETNOX_RETURN_FAILED;
     }
 
-    if(netnox_ssh_recv_packet(client,
-                              rx_payload,
-                              (uint32_t)sizeof(rx_payload),
-                              &rx_payload_len) != NETNOX_RETURN_SUCCESS) {
-        SSH_DEBUG("KEX: recv_packet failed");
-        return NETNOX_RETURN_FAILED;
+    for(;;) {
+        int handled = 0;
+        if(netnox_ssh_recv_packet(client, rx_payload, (uint32_t)sizeof(rx_payload), &rx_payload_len) != NETNOX_RETURN_SUCCESS) {
+            SSH_DEBUG("KEX: recv_packet failed");
+            return NETNOX_RETURN_FAILED;
+        }
+        if(rx_payload_len == 0u) {
+            continue;
+        }
+        if(rx_payload[0] == NETNOX_SSH_MSG_KEXINIT) {
+            break;
+        }
+        if(client->first_kex_done != 0u && netnox_ssh_is_channel_message(rx_payload[0]) != 0) {
+            if(netnox_ssh_defer_push(client, rx_payload, rx_payload_len) != NETNOX_RETURN_SUCCESS) {
+                return NETNOX_RETURN_FAILED;
+            }
+            continue;
+        }
+        if(netnox_ssh_handle_transport_message(client, rx_payload, rx_payload_len, &handled) != NETNOX_RETURN_SUCCESS) {
+            return NETNOX_RETURN_FAILED;
+        }
+        if(handled == 0 && client->first_kex_done == 0u) {
+            SSH_DEBUG("KEX: unexpected msg type %u before server KEXINIT", (unsigned)rx_payload[0]);
+            return NETNOX_RETURN_FAILED;
+        }
+        before_kexinit++;
+        if(++skipped > 256u) {
+            SSH_DEBUG("KEX: server KEXINIT did not arrive");
+            return NETNOX_RETURN_FAILED;
+        }
     }
 
-    if(rx_payload_len == 0u || rx_payload[0] != NETNOX_SSH_MSG_KEXINIT) {
-        SSH_DEBUG("KEX: unexpected msg type %u (len=%u)", (unsigned)(rx_payload_len > 0u ? rx_payload[0] : 0u), (unsigned)rx_payload_len);
-        return NETNOX_RETURN_FAILED;
-    }
     if(rx_payload_len > NETNOX_SSH_MAX_KEXINIT_PAYLOAD_LEN) {
         SSH_DEBUG("KEX: server KEXINIT too long");
         return NETNOX_RETURN_FAILED;
     }
     memcpy(client->kexinit_server_payload, rx_payload, rx_payload_len);
     client->kexinit_server_payload_len = rx_payload_len;
-    if(netnox_ssh_validate_server_kexinit(rx_payload, rx_payload_len) != NETNOX_RETURN_SUCCESS) {
-        SSH_DEBUG("KEX: validate_server_kexinit failed");
-        return NETNOX_RETURN_FAILED;
+
+    /* Strict KEX: the server's KEXINIT must be the first packet of the connection. */
+    if(client->first_kex_done == 0u && before_kexinit > 0u) {
+        const uint8_t * lists[NETNOX_SSH_KEXINIT_LIST_COUNT];
+        uint32_t lens[NETNOX_SSH_KEXINIT_LIST_COUNT];
+        if(netnox_ssh_parse_kexinit_lists(rx_payload, rx_payload_len, lists, lens) != NETNOX_RETURN_SUCCESS ||
+           noxssh_namelist_contains(lists[0], lens[0], NOXSSH_KEX_STRICT_SERVER) != 0) {
+            SSH_DEBUG("strict KEX violation: KEXINIT was not the first packet");
+            return NETNOX_RETURN_FAILED;
+        }
     }
 
     client->kexinit_exchanged = 1u;
-    SSH_DEBUG("KEX: performing Curve25519 KEX");
-    return netnox_ssh_perform_curve25519_kex(client);
+    return netnox_ssh_perform_kex(client);
 }
 
+/**
+ * @brief Answer a server-initiated rekey (server KEXINIT received mid-session).
+ * @internal
+ */
 static netnox_return_t netnox_ssh_handle_server_kexinit(netnox_ssh_client_t * client,
                                                         const uint8_t * server_kexinit,
                                                         uint32_t server_kexinit_len)
@@ -1868,31 +1776,24 @@ static netnox_return_t netnox_ssh_handle_server_kexinit(netnox_ssh_client_t * cl
     uint8_t tx_payload[NETNOX_SSH_KEXINIT_PAYLOAD_MAX_LEN];
     uint32_t tx_payload_len = 0u;
 
-    if(client == NULL || server_kexinit == NULL || server_kexinit_len == 0u) {
+    if(client == NULL || server_kexinit == NULL || server_kexinit_len == 0u ||
+       server_kexinit[0] != NETNOX_SSH_MSG_KEXINIT) {
         return NETNOX_RETURN_BAD_PARAM;
     }
-    if(server_kexinit[0] != NETNOX_SSH_MSG_KEXINIT) {
-        return NETNOX_RETURN_BAD_PARAM;
+    if(client->kex_in_progress != 0u || client->first_kex_done == 0u) {
+        SSH_DEBUG("rekey(server-init): unexpected KEXINIT");
+        return NETNOX_RETURN_FAILED;
     }
     if(server_kexinit_len > NETNOX_SSH_MAX_KEXINIT_PAYLOAD_LEN) {
         SSH_DEBUG("rekey(server-init): server KEXINIT too long");
         return NETNOX_RETURN_FAILED;
     }
-    if(netnox_ssh_validate_server_kexinit(server_kexinit, server_kexinit_len) != NETNOX_RETURN_SUCCESS) {
-        SSH_DEBUG("rekey(server-init): validate_server_kexinit failed");
-        return NETNOX_RETURN_FAILED;
-    }
     memcpy(client->kexinit_server_payload, server_kexinit, server_kexinit_len);
     client->kexinit_server_payload_len = server_kexinit_len;
 
-    if(netnox_ssh_build_kexinit_payload(tx_payload,
-                                        &tx_payload_len,
-                                        (uint32_t)sizeof(tx_payload)) != NETNOX_RETURN_SUCCESS) {
+    if(netnox_ssh_build_kexinit_payload(client, tx_payload, &tx_payload_len, (uint32_t)sizeof(tx_payload)) != NETNOX_RETURN_SUCCESS ||
+       tx_payload_len > NETNOX_SSH_MAX_KEXINIT_PAYLOAD_LEN) {
         SSH_DEBUG("rekey(server-init): build_kexinit_payload failed");
-        return NETNOX_RETURN_FAILED;
-    }
-    if(tx_payload_len > NETNOX_SSH_MAX_KEXINIT_PAYLOAD_LEN) {
-        SSH_DEBUG("rekey(server-init): local KEXINIT too long");
         return NETNOX_RETURN_FAILED;
     }
     memcpy(client->kexinit_client_payload, tx_payload, tx_payload_len);
@@ -1902,13 +1803,18 @@ static netnox_return_t netnox_ssh_handle_server_kexinit(netnox_ssh_client_t * cl
         return NETNOX_RETURN_FAILED;
     }
     client->kexinit_exchanged = 1u;
-    SSH_DEBUG("rekey(server-init): performing Curve25519 KEX");
-    return netnox_ssh_perform_curve25519_kex(client);
+    SSH_DEBUG("rekey(server-init): performing key exchange");
+    return netnox_ssh_perform_kex(client);
 }
 
 /**
  * @brief Receive packets until one of two expected message IDs is observed.
  * @internal
+ *
+ * Transport housekeeping is answered in place, a server rekey is run, and
+ * channel traffic for the open channel is deferred for the channel reader.
+ * While a key exchange runs, anything other than the expected KEX message is a
+ * protocol error.
  *
  * @param client SSH client context.
  * @param expect_a First expected message ID.
@@ -1926,7 +1832,7 @@ static netnox_return_t netnox_ssh_wait_for_message(netnox_ssh_client_t * client,
                                                    uint32_t out_payload_max,
                                                    uint32_t * out_payload_len)
 {
-    uint32_t i = 0u;
+    uint32_t skipped = 0u;
     uint8_t rx_payload[NETNOX_SSH_MAX_PACKET_LEN];
     uint32_t rx_payload_len = 0u;
 
@@ -1934,23 +1840,16 @@ static netnox_return_t netnox_ssh_wait_for_message(netnox_ssh_client_t * client,
         return NETNOX_RETURN_BAD_PARAM;
     }
 
-    for(i = 0u; i < 32u; i++) {
+    for(;;) {
+        int handled = 0;
         if(netnox_ssh_recv_packet(client,
                                   rx_payload,
                                   (uint32_t)sizeof(rx_payload),
                                   &rx_payload_len) != NETNOX_RETURN_SUCCESS) {
-            SSH_DEBUG("wait_for_message: recv_packet failed at iteration %u", (unsigned)i);
+            SSH_DEBUG("wait_for_message: recv_packet failed");
             return NETNOX_RETURN_FAILED;
         }
         if(rx_payload_len == 0u) {
-            continue;
-        }
-        if(rx_payload[0] == NETNOX_SSH_MSG_KEXINIT) {
-            SSH_DEBUG("wait_for_message: handling server-initiated KEXINIT");
-            if(netnox_ssh_handle_server_kexinit(client, rx_payload, rx_payload_len) != NETNOX_RETURN_SUCCESS) {
-                SSH_DEBUG("wait_for_message: server-initiated rekey failed");
-                return NETNOX_RETURN_FAILED;
-            }
             continue;
         }
         if(rx_payload[0] == expect_a || rx_payload[0] == expect_b) {
@@ -1965,14 +1864,40 @@ static netnox_return_t netnox_ssh_wait_for_message(netnox_ssh_client_t * client,
             *out_payload_len = rx_payload_len;
             return NETNOX_RETURN_SUCCESS;
         }
+        if(rx_payload[0] == NETNOX_SSH_MSG_KEXINIT) {
+            SSH_DEBUG("wait_for_message: handling server-initiated KEXINIT");
+            if(netnox_ssh_handle_server_kexinit(client, rx_payload, rx_payload_len) != NETNOX_RETURN_SUCCESS) {
+                SSH_DEBUG("wait_for_message: server-initiated rekey failed");
+                return NETNOX_RETURN_FAILED;
+            }
+            continue;
+        }
+        if(netnox_ssh_handle_transport_message(client, rx_payload, rx_payload_len, &handled) != NETNOX_RETURN_SUCCESS) {
+            return NETNOX_RETURN_FAILED;
+        }
+        if(handled != 0) {
+            continue;
+        }
+        if(client->kex_in_progress != 0u) {
+            SSH_DEBUG("wait_for_message: unexpected msg %u during key exchange (expect %u)",
+                      (unsigned)rx_payload[0], (unsigned)expect_a);
+            return NETNOX_RETURN_FAILED;
+        }
+        if(client->channel_open != 0u && netnox_ssh_is_channel_message(rx_payload[0]) != 0) {
+            if(netnox_ssh_defer_push(client, rx_payload, rx_payload_len) != NETNOX_RETURN_SUCCESS) {
+                return NETNOX_RETURN_FAILED;
+            }
+            continue;
+        }
         SSH_DEBUG("wait_for_message: got msg %u (expect %u or %u)",
                   (unsigned)rx_payload[0],
                   (unsigned)expect_a,
                   (unsigned)expect_b);
+        if(++skipped > 64u) {
+            SSH_DEBUG("wait_for_message: too many unexpected messages");
+            return NETNOX_RETURN_FAILED;
+        }
     }
-
-    SSH_DEBUG("wait_for_message: max iterations reached");
-    return NETNOX_RETURN_FAILED;
 }
 
 /**
@@ -2043,51 +1968,6 @@ static netnox_return_t netnox_ssh_negotiate_userauth_service(netnox_ssh_client_t
     }
 
     client->userauth_service_ready = 1u;
-    return NETNOX_RETURN_SUCCESS;
-}
-
-/**
- * @brief Perform service request/accept for ssh-connection (RFC 4254).
- * @internal
- */
-static netnox_return_t netnox_ssh_negotiate_connection_service(netnox_ssh_client_t * client)
-{
-    uint8_t payload[256];
-    uint32_t payload_len = 0u;
-    uint32_t offset = 1u;
-    const uint8_t * svc = NULL;
-    uint32_t svc_len = 0u;
-
-    if(client == NULL) {
-        return NETNOX_RETURN_BAD_PARAM;
-    }
-    SSH_DEBUG("negotiate_connection: sending service request ssh-connection");
-    if(netnox_ssh_send_service_request(client, NETNOX_SSH_SERVICE_CONNECTION) != NETNOX_RETURN_SUCCESS) {
-        SSH_DEBUG("negotiate_connection: send_service_request failed");
-        return NETNOX_RETURN_FAILED;
-    }
-    if(netnox_ssh_wait_for_message(client,
-                                   NETNOX_SSH_MSG_SERVICE_ACCEPT,
-                                   0xFFu,
-                                   payload,
-                                   (uint32_t)sizeof(payload),
-                                   &payload_len) != NETNOX_RETURN_SUCCESS) {
-        SSH_DEBUG("negotiate_connection: wait_for_message SERVICE_ACCEPT failed");
-        return NETNOX_RETURN_FAILED;
-    }
-    if(payload[0] != NETNOX_SSH_MSG_SERVICE_ACCEPT) {
-        SSH_DEBUG("negotiate_connection: unexpected message %u", (unsigned)payload[0]);
-        return NETNOX_RETURN_FAILED;
-    }
-    if(netnox_ssh_payload_read_string_view(payload, payload_len, &offset, &svc, &svc_len) != NETNOX_RETURN_SUCCESS) {
-        return NETNOX_RETURN_FAILED;
-    }
-    if(svc_len != strlen(NETNOX_SSH_SERVICE_CONNECTION) ||
-       memcmp(svc, NETNOX_SSH_SERVICE_CONNECTION, svc_len) != 0) {
-        return NETNOX_RETURN_FAILED;
-    }
-
-    client->connection_service_ready = 1u;
     return NETNOX_RETURN_SUCCESS;
 }
 
@@ -2247,6 +2127,9 @@ static netnox_return_t netnox_ssh_wait_userauth_result(netnox_ssh_client_t * cli
     SSH_DEBUG("authenticate: got message type %u", (unsigned)payload[0]);
     if(payload[0] == NETNOX_SSH_MSG_USERAUTH_SUCCESS) {
         client->authenticated = 1u;
+        /* RFC 4252 section 5.1: the service named in the request (ssh-connection)
+         * starts on success; it is never requested with SERVICE_REQUEST. */
+        client->connection_service_ready = 1u;
         return NETNOX_RETURN_SUCCESS;
     }
     if(payload[0] == NETNOX_SSH_MSG_USERAUTH_FAILURE) {
@@ -2283,7 +2166,10 @@ static netnox_return_t netnox_ssh_send_channel_open_session(netnox_ssh_client_t 
     if(netnox_ssh_payload_append_u32(payload, &payload_len, (uint32_t)sizeof(payload), client->local_window_size) != NETNOX_RETURN_SUCCESS) {
         return NETNOX_RETURN_FAILED;
     }
-    if(netnox_ssh_payload_append_u32(payload, &payload_len, (uint32_t)sizeof(payload), NETNOX_SSH_CHANNEL_MAX_PACKET_SIZE) != NETNOX_RETURN_SUCCESS) {
+    /* Largest data payload netnox_ssh_client_recv_data() delivers in one call. */
+    if(netnox_ssh_payload_append_u32(payload, &payload_len, (uint32_t)sizeof(payload),
+                                     (NETNOX_SSH_CHANNEL_MAX_PACKET_SIZE < NETNOX_SSH_MAX_DATA_LEN) ?
+                                     NETNOX_SSH_CHANNEL_MAX_PACKET_SIZE : NETNOX_SSH_MAX_DATA_LEN) != NETNOX_RETURN_SUCCESS) {
         return NETNOX_RETURN_FAILED;
     }
 
@@ -2300,9 +2186,66 @@ netnox_return_t netnox_ssh_client_init(netnox_ssh_client_t * client, netnox_inte
     client->itf = itf;
     client->port = (port == 0u) ? NETNOX_SSH_DEFAULT_PORT : port;
 
+    if(netnox_ssh_copy_string(client->kex_alg_list,
+                              (uint16_t)sizeof(client->kex_alg_list),
+                              noxssh_kex_default_alg_list()) != NETNOX_RETURN_SUCCESS) {
+        return NETNOX_RETURN_FAILED;
+    }
     return netnox_ssh_copy_string(client->client_ident,
                                   (uint16_t)sizeof(client->client_ident),
                                   NETNOX_SSH_DEFAULT_CLIENT_IDENT);
+}
+
+netnox_return_t netnox_ssh_client_set_kex_algorithms(netnox_ssh_client_t * client, const char * alg_list)
+{
+    if(client == NULL || alg_list == NULL) {
+        return NETNOX_RETURN_BAD_PARAM;
+    }
+    if(client->connected != 0u) {
+        return NETNOX_RETURN_FAILED;
+    }
+    if(noxssh_kex_validate_alg_list(alg_list) != NETNOX_RETURN_SUCCESS) {
+        SSH_DEBUG("set_kex_algorithms: unsupported entry in \"%s\"", alg_list);
+        return NETNOX_RETURN_BAD_PARAM;
+    }
+    return netnox_ssh_copy_string(client->kex_alg_list, (uint16_t)sizeof(client->kex_alg_list), alg_list);
+}
+
+const char * netnox_ssh_client_get_kex_algorithm(const netnox_ssh_client_t * client)
+{
+    if(client == NULL || client->first_kex_done == 0u) {
+        return NULL;
+    }
+    return noxssh_kex_alg_name((noxssh_kex_alg_t)client->kex_alg);
+}
+
+int netnox_ssh_client_kex_is_post_quantum(const netnox_ssh_client_t * client)
+{
+    if(client == NULL || client->first_kex_done == 0u) {
+        return 0;
+    }
+    return noxssh_kex_alg_is_pq((noxssh_kex_alg_t)client->kex_alg);
+}
+
+const char * netnox_ssh_client_get_cipher(const netnox_ssh_client_t * client)
+{
+    if(client == NULL || client->first_kex_done == 0u) {
+        return NULL;
+    }
+    return noxssh_cipher_name((noxssh_cipher_alg_t)client->c2s_cipher);
+}
+
+const char * netnox_ssh_client_get_host_key_algorithm(const netnox_ssh_client_t * client)
+{
+    if(client == NULL || client->first_kex_done == 0u) {
+        return NULL;
+    }
+    return client->host_key_alg;
+}
+
+int netnox_ssh_client_kex_is_strict(const netnox_ssh_client_t * client)
+{
+    return (client != NULL && client->first_kex_done != 0u && client->kex_strict != 0u) ? 1 : 0;
 }
 
 void netnox_ssh_client_set_io_callbacks(netnox_ssh_client_t * client,
@@ -2527,15 +2470,6 @@ netnox_return_t netnox_ssh_client_open_session(netnox_ssh_client_t * client)
     }
     client->local_channel_id = 0u;
     client->local_window_size = NETNOX_SSH_CHANNEL_WINDOW_SIZE;
-
-    if(client->connection_service_ready == 0u) {
-        SSH_DEBUG("open_session: requesting ssh-connection service");
-        if(netnox_ssh_negotiate_connection_service(client) != NETNOX_RETURN_SUCCESS) {
-            SSH_DEBUG("open_session: negotiate_connection_service failed");
-            return NETNOX_RETURN_FAILED;
-        }
-        SSH_DEBUG("open_session: ssh-connection service accepted");
-    }
 
     if(netnox_ssh_send_channel_open_session(client) != NETNOX_RETURN_SUCCESS) {
         SSH_DEBUG("open_session: send CHANNEL_OPEN(session) failed");
@@ -2787,39 +2721,94 @@ netnox_return_t netnox_ssh_client_request_shell(netnox_ssh_client_t * client)
     return netnox_ssh_client_request_shell_ex(client, 1u);
 }
 
+/**
+ * @brief Process incoming packets until the peer opens its channel window.
+ * @internal
+ *
+ * Channel traffic received meanwhile is deferred for the channel reader.
+ */
+static netnox_return_t netnox_ssh_wait_remote_window(netnox_ssh_client_t * client)
+{
+    uint8_t rx_payload[NETNOX_SSH_MAX_PACKET_LEN];
+    uint32_t rx_payload_len = 0u;
+    uint32_t i = 0u;
+
+    for(i = 0u; i < 4096u && client->remote_window_size == 0u; i++) {
+        int handled = 0;
+        if(netnox_ssh_recv_packet(client, rx_payload, (uint32_t)sizeof(rx_payload), &rx_payload_len) != NETNOX_RETURN_SUCCESS) {
+            return NETNOX_RETURN_FAILED;
+        }
+        if(rx_payload_len == 0u) {
+            continue;
+        }
+        if(rx_payload[0] == NETNOX_SSH_MSG_KEXINIT) {
+            if(netnox_ssh_handle_server_kexinit(client, rx_payload, rx_payload_len) != NETNOX_RETURN_SUCCESS) {
+                return NETNOX_RETURN_FAILED;
+            }
+            continue;
+        }
+        if(netnox_ssh_handle_transport_message(client, rx_payload, rx_payload_len, &handled) != NETNOX_RETURN_SUCCESS) {
+            return NETNOX_RETURN_FAILED;
+        }
+        if(handled != 0) {
+            continue;
+        }
+        if(netnox_ssh_is_channel_message(rx_payload[0]) != 0) {
+            if(netnox_ssh_defer_push(client, rx_payload, rx_payload_len) != NETNOX_RETURN_SUCCESS) {
+                return NETNOX_RETURN_FAILED;
+            }
+            if(rx_payload[0] == NETNOX_SSH_MSG_CHANNEL_CLOSE) {
+                return NETNOX_RETURN_FAILED;
+            }
+        }
+    }
+    return (client->remote_window_size > 0u) ? NETNOX_RETURN_SUCCESS : NETNOX_RETURN_FAILED;
+}
+
 netnox_return_t netnox_ssh_client_send_data(netnox_ssh_client_t * client,
                                             const uint8_t * data,
                                             uint32_t len)
 {
+    uint8_t payload[1u + 4u + 4u + NETNOX_SSH_MAX_DATA_LEN];
+    uint32_t sent = 0u;
+
     if(client == NULL || data == NULL || len == 0u || len > NETNOX_SSH_MAX_DATA_LEN) {
         return NETNOX_RETURN_BAD_PARAM;
     }
-
-    uint8_t payload[4u + 1u + 4u + 4u + NETNOX_SSH_MAX_DATA_LEN];
-    uint32_t payload_len = 0u;
-    uint32_t chunk_len = len;
-
     if(client->connected == 0u || client->channel_open == 0u) {
         return NETNOX_RETURN_BAD_PARAM;
     }
-    if(client->remote_max_packet_size != 0u && chunk_len > client->remote_max_packet_size) {
-        chunk_len = client->remote_max_packet_size;
-    }
-    if(chunk_len > NETNOX_SSH_MAX_DATA_LEN) {
-        chunk_len = NETNOX_SSH_MAX_DATA_LEN;
-    }
 
-    if(netnox_ssh_payload_append_u8(payload, &payload_len, (uint32_t)sizeof(payload), NETNOX_SSH_MSG_CHANNEL_DATA) != NETNOX_RETURN_SUCCESS) {
-        return NETNOX_RETURN_FAILED;
-    }
-    if(netnox_ssh_payload_append_u32(payload, &payload_len, (uint32_t)sizeof(payload), client->remote_channel_id) != NETNOX_RETURN_SUCCESS) {
-        return NETNOX_RETURN_FAILED;
-    }
-    if(netnox_ssh_payload_append_string(payload, &payload_len, (uint32_t)sizeof(payload), data, chunk_len) != NETNOX_RETURN_SUCCESS) {
-        return NETNOX_RETURN_FAILED;
-    }
+    while(sent < len) {
+        uint32_t payload_len = 0u;
+        uint32_t chunk_len = len - sent;
 
-    return netnox_ssh_send_packet(client, payload, payload_len);
+        /* RFC 4254 section 5.2: never send more than the peer's window allows. */
+        if(client->remote_window_size == 0u) {
+            SSH_DEBUG2("send_data: remote window closed, waiting for WINDOW_ADJUST");
+            if(netnox_ssh_wait_remote_window(client) != NETNOX_RETURN_SUCCESS) {
+                return NETNOX_RETURN_FAILED;
+            }
+        }
+        if(chunk_len > client->remote_window_size) {
+            chunk_len = client->remote_window_size;
+        }
+        if(client->remote_max_packet_size != 0u && chunk_len > client->remote_max_packet_size) {
+            chunk_len = client->remote_max_packet_size;
+        }
+
+        if(netnox_ssh_payload_append_u8(payload, &payload_len, (uint32_t)sizeof(payload), NETNOX_SSH_MSG_CHANNEL_DATA) != NETNOX_RETURN_SUCCESS ||
+           netnox_ssh_payload_append_u32(payload, &payload_len, (uint32_t)sizeof(payload), client->remote_channel_id) != NETNOX_RETURN_SUCCESS ||
+           netnox_ssh_payload_append_string(payload, &payload_len, (uint32_t)sizeof(payload), &data[sent], chunk_len) != NETNOX_RETURN_SUCCESS) {
+            return NETNOX_RETURN_FAILED;
+        }
+        if(netnox_ssh_send_packet(client, payload, payload_len) != NETNOX_RETURN_SUCCESS) {
+            return NETNOX_RETURN_FAILED;
+        }
+        client->remote_window_size -= chunk_len;
+        sent += chunk_len;
+    }
+    return NETNOX_RETURN_SUCCESS;
 }
 
 netnox_return_t netnox_ssh_client_send_keepalive(netnox_ssh_client_t * client)
@@ -2855,6 +2844,53 @@ netnox_return_t netnox_ssh_client_rekey(netnox_ssh_client_t * client)
     return netnox_ssh_exchange_kexinit(client);
 }
 
+/**
+ * @brief Account for received channel data and reopen our window when half used.
+ * @internal
+ */
+static netnox_return_t netnox_ssh_consume_local_window(netnox_ssh_client_t * client, uint32_t n)
+{
+    uint8_t payload[1u + 4u + 4u];
+    uint32_t payload_len = 0u;
+    uint32_t add = 0u;
+
+    if(n >= client->local_window_size) {
+        if(n > client->local_window_size) {
+            SSH_DEBUG("recv_data: peer exceeded channel window (%u > %u)",
+                      (unsigned)n, (unsigned)client->local_window_size);
+        }
+        client->local_window_size = 0u;
+    } else {
+        client->local_window_size -= n;
+    }
+    if(client->local_window_size > (NETNOX_SSH_CHANNEL_WINDOW_SIZE / 2u)) {
+        return NETNOX_RETURN_SUCCESS;
+    }
+    add = NETNOX_SSH_CHANNEL_WINDOW_SIZE - client->local_window_size;
+    if(netnox_ssh_payload_append_u8(payload, &payload_len, (uint32_t)sizeof(payload), NETNOX_SSH_MSG_CHANNEL_WINDOW_ADJUST) != NETNOX_RETURN_SUCCESS ||
+       netnox_ssh_payload_append_u32(payload, &payload_len, (uint32_t)sizeof(payload), client->remote_channel_id) != NETNOX_RETURN_SUCCESS ||
+       netnox_ssh_payload_append_u32(payload, &payload_len, (uint32_t)sizeof(payload), add) != NETNOX_RETURN_SUCCESS ||
+       netnox_ssh_send_packet(client, payload, payload_len) != NETNOX_RETURN_SUCCESS) {
+        return NETNOX_RETURN_FAILED;
+    }
+    client->local_window_size += add;
+    SSH_DEBUG3("window adjust sent: +%u", (unsigned)add);
+    return NETNOX_RETURN_SUCCESS;
+}
+
+/** @brief Send a channel message that carries only the recipient channel (EOF, CLOSE, FAILURE...). */
+static netnox_return_t netnox_ssh_send_channel_simple(netnox_ssh_client_t * client, uint8_t msg)
+{
+    uint8_t payload[1u + 4u];
+    uint32_t payload_len = 0u;
+
+    if(netnox_ssh_payload_append_u8(payload, &payload_len, (uint32_t)sizeof(payload), msg) != NETNOX_RETURN_SUCCESS ||
+       netnox_ssh_payload_append_u32(payload, &payload_len, (uint32_t)sizeof(payload), client->remote_channel_id) != NETNOX_RETURN_SUCCESS) {
+        return NETNOX_RETURN_FAILED;
+    }
+    return netnox_ssh_send_packet(client, payload, payload_len);
+}
+
 netnox_return_t netnox_ssh_client_recv_data(netnox_ssh_client_t * client,
                                             uint8_t * data,
                                             uint32_t * len)
@@ -2876,11 +2912,33 @@ netnox_return_t netnox_ssh_client_recv_data(netnox_ssh_client_t * client,
         return NETNOX_RETURN_BAD_PARAM;
     }
 
+    /* Data a previous call could not hand over completes first. */
+    if(client->rx_pending_off < client->rx_pending_len) {
+        copy_len = client->rx_pending_len - client->rx_pending_off;
+        if(copy_len > *len) {
+            copy_len = *len;
+        }
+        memcpy(data, &client->rx_pending[client->rx_pending_off], copy_len);
+        client->rx_pending_off += copy_len;
+        if(client->rx_pending_off >= client->rx_pending_len) {
+            client->rx_pending_off = 0u;
+            client->rx_pending_len = 0u;
+        }
+        *len = copy_len;
+        return NETNOX_RETURN_SUCCESS;
+    }
+
     if(client->connected == 0u || client->channel_open == 0u) {
         return NETNOX_RETURN_BAD_PARAM;
     }
     for(;;) {
-        if(netnox_ssh_recv_packet(client, payload, (uint32_t)sizeof(payload), &payload_len) != NETNOX_RETURN_SUCCESS) {
+        int handled = 0;
+        int popped = netnox_ssh_defer_pop(client, payload, (uint32_t)sizeof(payload), &payload_len);
+        if(popped < 0) {
+            return NETNOX_RETURN_FAILED;
+        }
+        if(popped == 0 &&
+           netnox_ssh_recv_packet(client, payload, (uint32_t)sizeof(payload), &payload_len) != NETNOX_RETURN_SUCCESS) {
             return NETNOX_RETURN_FAILED;
         }
         if(payload_len == 0u) {
@@ -2893,25 +2951,14 @@ netnox_return_t netnox_ssh_client_recv_data(netnox_ssh_client_t * client,
             }
             continue;
         }
-
-        if(payload[0] == NETNOX_SSH_MSG_CHANNEL_DATA) {
-            offset = 1u;
-            if(netnox_ssh_payload_read_u32(payload, payload_len, &offset, &recipient_channel) != NETNOX_RETURN_SUCCESS) {
-                return NETNOX_RETURN_FAILED;
-            }
-            if(recipient_channel != client->local_channel_id) {
-                return NETNOX_RETURN_FAILED;
-            }
-            if(netnox_ssh_payload_read_string_view(payload, payload_len, &offset, &str_data, &str_len) != NETNOX_RETURN_SUCCESS) {
-                return NETNOX_RETURN_FAILED;
-            }
-            copy_len = (*len < str_len) ? *len : str_len;
-            memcpy(data, str_data, copy_len);
-            *len = copy_len;
-            return NETNOX_RETURN_SUCCESS;
+        if(netnox_ssh_handle_transport_message(client, payload, payload_len, &handled) != NETNOX_RETURN_SUCCESS) {
+            return NETNOX_RETURN_FAILED;
+        }
+        if(handled != 0) {
+            continue;
         }
 
-        if(payload[0] == NETNOX_SSH_MSG_CHANNEL_EXTENDED_DATA) {
+        if(payload[0] == NETNOX_SSH_MSG_CHANNEL_DATA || payload[0] == NETNOX_SSH_MSG_CHANNEL_EXTENDED_DATA) {
             offset = 1u;
             if(netnox_ssh_payload_read_u32(payload, payload_len, &offset, &recipient_channel) != NETNOX_RETURN_SUCCESS) {
                 return NETNOX_RETURN_FAILED;
@@ -2919,18 +2966,38 @@ netnox_return_t netnox_ssh_client_recv_data(netnox_ssh_client_t * client,
             if(recipient_channel != client->local_channel_id) {
                 return NETNOX_RETURN_FAILED;
             }
-            if(netnox_ssh_payload_read_u32(payload, payload_len, &offset, &data_type_code) != NETNOX_RETURN_SUCCESS) {
+            if(payload[0] == NETNOX_SSH_MSG_CHANNEL_EXTENDED_DATA &&
+               netnox_ssh_payload_read_u32(payload, payload_len, &offset, &data_type_code) != NETNOX_RETURN_SUCCESS) {
                 return NETNOX_RETURN_FAILED;
             }
             if(netnox_ssh_payload_read_string_view(payload, payload_len, &offset, &str_data, &str_len) != NETNOX_RETURN_SUCCESS) {
                 return NETNOX_RETURN_FAILED;
             }
+            if(netnox_ssh_consume_local_window(client, str_len) != NETNOX_RETURN_SUCCESS) {
+                return NETNOX_RETURN_FAILED;
+            }
+            if(str_len == 0u) {
+                continue;
+            }
             copy_len = (*len < str_len) ? *len : str_len;
             memcpy(data, str_data, copy_len);
+            if(copy_len < str_len) {
+                uint32_t rest = str_len - copy_len;
+                if(rest > (uint32_t)sizeof(client->rx_pending)) {
+                    SSH_DEBUG("recv_data: dropping %u bytes beyond the channel max packet size",
+                              (unsigned)(rest - (uint32_t)sizeof(client->rx_pending)));
+                    rest = (uint32_t)sizeof(client->rx_pending);
+                }
+                memcpy(client->rx_pending, &str_data[copy_len], rest);
+                client->rx_pending_len = rest;
+                client->rx_pending_off = 0u;
+            }
             *len = copy_len;
-            SSH_DEBUG("recv_data: CHANNEL_EXTENDED_DATA type=%u len=%u",
-                      (unsigned)data_type_code,
-                      (unsigned)copy_len);
+            if(payload[0] == NETNOX_SSH_MSG_CHANNEL_EXTENDED_DATA) {
+                SSH_DEBUG2("recv_data: CHANNEL_EXTENDED_DATA type=%u len=%u",
+                           (unsigned)data_type_code,
+                           (unsigned)str_len);
+            }
             return NETNOX_RETURN_SUCCESS;
         }
 
@@ -2949,7 +3016,6 @@ netnox_return_t netnox_ssh_client_recv_data(netnox_ssh_client_t * client,
                 return NETNOX_RETURN_FAILED;
             }
             want_reply = payload[offset++];
-            (void)want_reply;
             if(req_type_len == (uint32_t)strlen("exit-status") &&
                memcmp(req_type, "exit-status", req_type_len) == 0) {
                 if(netnox_ssh_payload_read_u32(payload, payload_len, &offset, &exit_status) != NETNOX_RETURN_SUCCESS) {
@@ -2958,6 +3024,21 @@ netnox_return_t netnox_ssh_client_recv_data(netnox_ssh_client_t * client,
                 client->remote_exit_status = exit_status;
                 client->remote_exit_status_valid = 1u;
                 SSH_DEBUG("recv_data: captured remote exit-status=%u", (unsigned)exit_status);
+            } else if(req_type_len == (uint32_t)strlen("exit-signal") &&
+                      memcmp(req_type, "exit-signal", req_type_len) == 0) {
+                const uint8_t * sig_name = NULL;
+                uint32_t sig_name_len = 0u;
+                if(netnox_ssh_payload_read_string_view(payload, payload_len, &offset, &sig_name, &sig_name_len) == NETNOX_RETURN_SUCCESS) {
+                    SSH_DEBUG("recv_data: remote process terminated by signal %.*s", (int)sig_name_len, (const char *)sig_name);
+                }
+                /* Mirror OpenSSH: a signal-terminated command exits with 255. */
+                client->remote_exit_status = 255u;
+                client->remote_exit_status_valid = 1u;
+            }
+            /* Unknown requests that want a reply (e.g. keepalive@openssh.com) get CHANNEL_FAILURE. */
+            if(want_reply != 0u &&
+               netnox_ssh_send_channel_simple(client, NETNOX_SSH_MSG_CHANNEL_FAILURE) != NETNOX_RETURN_SUCCESS) {
+                return NETNOX_RETURN_FAILED;
             }
             continue;
         }
@@ -2969,11 +3050,22 @@ netnox_return_t netnox_ssh_client_recv_data(netnox_ssh_client_t * client,
         }
 
         if(payload[0] == NETNOX_SSH_MSG_CHANNEL_CLOSE) {
+            /* RFC 4254 section 5.3: answer with our own CLOSE. */
+            (void)netnox_ssh_send_channel_simple(client, NETNOX_SSH_MSG_CHANNEL_CLOSE);
             client->channel_open = 0u;
             *len = 0u;
             return NETNOX_RETURN_SUCCESS;
         }
+        SSH_DEBUG2("recv_data: ignoring message %u", (unsigned)payload[0]);
     }
+}
+
+int netnox_ssh_client_has_buffered_data(const netnox_ssh_client_t * client)
+{
+    if(client == NULL) {
+        return 0;
+    }
+    return (client->rx_pending_off < client->rx_pending_len || client->defer_off < client->defer_len) ? 1 : 0;
 }
 
 netnox_return_t netnox_ssh_client_get_remote_exit_status(const netnox_ssh_client_t * client,
@@ -3010,11 +3102,37 @@ netnox_return_t netnox_ssh_client_close(netnox_ssh_client_t * client)
     client->remote_max_packet_size = 0u;
     client->server_host_key_blob_len = 0u;
     client->server_host_key_ready = 0u;
-    memset(client->ed25519_private_key, 0, sizeof(client->ed25519_private_key));
+    noxssh_secure_zero(client->ed25519_private_key, sizeof(client->ed25519_private_key));
     memset(client->ed25519_public_key, 0, sizeof(client->ed25519_public_key));
     client->has_ed25519_key = 0u;
     client->remote_exit_status_valid = 0u;
     client->remote_exit_status = 0u;
     client->server_ident[0] = '\0';
+    client->first_kex_done = 0u;
+    client->kex_in_progress = 0u;
+    client->kex_strict = 0u;
+    client->session_id_len = 0u;
+    client->send_seq = 0u;
+    client->recv_seq = 0u;
+    client->defer_len = 0u;
+    client->defer_off = 0u;
+    client->rx_pending_len = 0u;
+    client->rx_pending_off = 0u;
+    /* Wipe every secret the connection held. */
+    noxssh_secure_zero(client->password, sizeof(client->password));
+    noxssh_secure_zero(client->kex_k_enc, sizeof(client->kex_k_enc));
+    client->kex_k_enc_len = 0u;
+    noxssh_secure_zero(client->session_id, sizeof(client->session_id));
+    noxssh_secure_zero(client->exchange_hash, sizeof(client->exchange_hash));
+    noxssh_secure_zero(client->c2s_iv, sizeof(client->c2s_iv));
+    noxssh_secure_zero(client->s2c_iv, sizeof(client->s2c_iv));
+    noxssh_secure_zero(client->c2s_key, sizeof(client->c2s_key));
+    noxssh_secure_zero(client->s2c_key, sizeof(client->s2c_key));
+    noxssh_secure_zero(client->c2s_mac_key, sizeof(client->c2s_mac_key));
+    noxssh_secure_zero(client->s2c_mac_key, sizeof(client->s2c_mac_key));
+    noxssh_secure_zero(client->c2s_counter, sizeof(client->c2s_counter));
+    noxssh_secure_zero(client->s2c_counter, sizeof(client->s2c_counter));
+    noxssh_secure_zero(client->defer_buf, sizeof(client->defer_buf));
+    noxssh_secure_zero(client->rx_pending, sizeof(client->rx_pending));
     return NETNOX_RETURN_SUCCESS;
 }
