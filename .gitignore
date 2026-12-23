@@ -1,6 +1,7 @@
 # Build outputs
 /bin/
 /build/
+/build-*/
 /dist/
 /out/
 

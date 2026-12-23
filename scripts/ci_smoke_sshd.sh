@@ -100,4 +100,25 @@ if ! OUT="$("$NOXSSH" -d --batch --strict-host-key-checking no -i "$KEYDIR/id" -
   exit 1
 fi
 [[ "$OUT" == *ci_noxssh_ok* ]]
-echo 'ci_smoke_sshd: exec, PTY shell, invalid account, NoxSSH client passed'
+echo "ci_smoke_sshd: NoxSSH post-quantum key exchange $(date -u +%FT%TZ)"
+[[ "$OUT" == *"Key exchange: mlkem768x25519-sha256 (post-quantum hybrid)"* ]]
+[[ "$OUT" == *"strict KEX"* ]]
+NOX_OPTS=(--batch --strict-host-key-checking no -i "$KEYDIR/id" -p "$PORT")
+echo "ci_smoke_sshd: NoxSSH classical key exchange $(date -u +%FT%TZ)"
+OUT="$("$NOXSSH" "${NOX_OPTS[@]}" --kex-algorithms curve25519-sha256 "$USER_NAME@127.0.0.1" 'printf ci_noxssh_classic_ok' 2>&1)"
+[[ "$OUT" == *ci_noxssh_classic_ok* && "$OUT" == *"Key exchange: curve25519-sha256"* ]]
+echo "ci_smoke_sshd: NoxSSH remote exit status $(date -u +%FT%TZ)"
+if "$NOXSSH" "${NOX_OPTS[@]}" "$USER_NAME@127.0.0.1" 'exit 7' >/dev/null 2>&1; then
+  echo 'NoxSSH returned success instead of status 7' >&2; exit 1
+else
+  rc=$?
+  ((rc == 7)) || { echo "NoxSSH returned status $rc instead of 7" >&2; exit 1; }
+fi
+if ssh -Q kex | grep -qx mlkem768x25519-sha256; then
+  echo "ci_smoke_sshd: OpenSSH post-quantum key exchange $(date -u +%FT%TZ)"
+  OUT="$(ssh "${SSH_OPTS[@]}" -o KexAlgorithms=mlkem768x25519-sha256 "$USER_NAME@127.0.0.1" 'printf ci_openssh_pq_ok')"
+  [[ "$OUT" == 'ci_openssh_pq_ok' ]]
+else
+  echo "ci_smoke_sshd: OpenSSH $(ssh -V 2>&1) lacks mlkem768x25519-sha256; post-quantum interop covered by noxssh"
+fi
+echo 'ci_smoke_sshd: exec, PTY shell, invalid account, NoxSSH client (post-quantum and classical) passed'
