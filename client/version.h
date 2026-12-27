@@ -12,11 +12,11 @@
 /** @brief Major version number. */
 #define NOXSSH_VERSION_MAJOR 0
 /** @brief Minor version number. */
-#define NOXSSH_VERSION_MINOR 2
+#define NOXSSH_VERSION_MINOR 4
 /** @brief Patch version number. */
-#define NOXSSH_VERSION_PATCH 26
+#define NOXSSH_VERSION_PATCH 0
 
 /** @brief Version string for display (e.g. "0.1.0"). */
-#define NOXSSH_VERSION_STRING "0.2.26"
+#define NOXSSH_VERSION_STRING "0.4.0"
 
 #endif /* NOXSSH_VERSION_H */

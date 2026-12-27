@@ -10,13 +10,14 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
-#ifdef __linux__
+#if defined(__linux__) || defined(__CYGWIN__)
 #include <sys/random.h>
 #endif
 #include "daemon_runtime.h"
 #include "auth_posix.h"
 #include "../noxtls/noxtls-lib/pkc/ed25519/noxtls_ed25519.h"
 #include "../client/version.h"
+#include "noxssh_kex.h"
 
 /* 4 + 11 + 4 + 32 bytes, encoded as 68 base64 characters. */
 static int print_host_public_key(const uint8_t seed[32])
@@ -41,7 +42,7 @@ static int print_host_public_key(const uint8_t seed[32])
 
 static int random_seed(uint8_t seed[32])
 {
-#ifdef __linux__
+#if defined(__linux__) || defined(__CYGWIN__)
     size_t pos = 0;
     while(pos < 32u) {
         ssize_t n = getrandom(seed + pos, 32u - pos, 0);
@@ -134,11 +135,20 @@ int main(int argc, char **argv)
     const char *check_user = NULL;
     uint8_t seed[32];
     uint16_t port = 2222u;
+    const char *kex_algorithms = NULL;
     int i, print_public = 0;
     for(i = 1; i < argc; i++) {
         if(!strcmp(argv[i], "--help") || !strcmp(argv[i], "-h")) {
-            fprintf(stderr, "noxsshd " NOXSSH_VERSION_STRING "\nUsage: %s [-b bind] [-p port] [--host-key absolute-path] [--check-user account | --print-host-public-key]\nPublic-key authentication only; binds 127.0.0.1 by default.\n", argv[0]);
+            fprintf(stderr, "noxsshd " NOXSSH_VERSION_STRING "\nUsage: %s [-b bind] [-p port] [--host-key absolute-path] [--kex-algorithms list] [--check-user account | --print-host-public-key]\n"
+                            "Public-key authentication only; binds 127.0.0.1 by default.\n"
+                            "Key exchange default: %s\n", argv[0], noxssh_kex_default_alg_list());
             return 0;
+        } else if(!strcmp(argv[i], "--kex-algorithms") && i + 1 < argc) {
+            kex_algorithms = argv[++i];
+            if(noxssh_kex_validate_alg_list(kex_algorithms) != NETNOX_RETURN_SUCCESS) {
+                fprintf(stderr, "noxsshd: unsupported --kex-algorithms (supported: %s)\n", noxssh_kex_default_alg_list());
+                return 2;
+            }
         } else if(!strcmp(argv[i], "-b") && i + 1 < argc) bind_host = argv[++i];
         else if(!strcmp(argv[i], "-p") && i + 1 < argc) {
             char *end; unsigned long value = strtoul(argv[++i], &end, 10);
@@ -160,6 +170,7 @@ int main(int argc, char **argv)
         memset(seed, 0, sizeof(seed));
         return i == 0 ? 0 : 1;
     }
+    noxsshd_set_kex_algorithms(kex_algorithms);
     i = noxsshd_listen_loop(bind_host, port, seed);
     memset(seed, 0, sizeof(seed));
     return i;

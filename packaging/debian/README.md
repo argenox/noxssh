@@ -19,7 +19,7 @@ From the repository root:
 
 Output directory: `dist/debian/`
 
-Example package name: `noxssh_0.2.25_amd64.deb`
+Example package name: `noxssh_0.4.0_amd64.deb`
 
 ## Install
 
@@ -41,4 +41,4 @@ The `Release on tag` GitHub Actions workflow builds Debian packages for Linux x8
 - `noxssh-linux-x86_64-v<version>.deb`
 - `noxssh-linux-arm64-v<version>.deb`
 
-Package version is taken from `client/version.h` (`NOXSSH_VERSION_STRING`), which must match the release tag (for example tag `v0.2.25`).
+Package version is taken from `client/version.h` (`NOXSSH_VERSION_STRING`), which must match the release tag (for example tag `v0.4.0`).

@@ -65,6 +65,10 @@ typedef struct netnox_interface_s netnox_interface_t;
 #define NETNOX_SSH_MSG_DISCONNECT (1u)
 /** @brief SSH message number for ignore. */
 #define NETNOX_SSH_MSG_IGNORE (2u)
+/** @brief SSH message number for unimplemented. */
+#define NETNOX_SSH_MSG_UNIMPLEMENTED (3u)
+/** @brief SSH message number for debug. */
+#define NETNOX_SSH_MSG_DEBUG (4u)
 /** @brief SSH message number for ext-info (RFC 8308). */
 #define NETNOX_SSH_MSG_EXT_INFO (7u)
 /** @brief SSH message number for global request. */
@@ -82,10 +86,14 @@ typedef struct netnox_interface_s netnox_interface_t;
 #define NETNOX_SSH_MSG_KEXINIT (20u)
 /** @brief SSH message number for NEWKEYS. */
 #define NETNOX_SSH_MSG_NEWKEYS (21u)
-/** @brief SSH message number for ECDH key exchange init. */
+/** @brief SSH message number for ECDH key exchange init (also the hybrid KEX init). */
 #define NETNOX_SSH_MSG_KEX_ECDH_INIT (30u)
-/** @brief SSH message number for ECDH key exchange reply. */
+/** @brief SSH message number for ECDH key exchange reply (also the hybrid KEX reply). */
 #define NETNOX_SSH_MSG_KEX_ECDH_REPLY (31u)
+/** @brief SSH_MSG_KEX_HYBRID_INIT (draft-ietf-sshm-mlkem-hybrid-kex); same number as ECDH init. */
+#define NETNOX_SSH_MSG_KEX_HYBRID_INIT (30u)
+/** @brief SSH_MSG_KEX_HYBRID_REPLY (draft-ietf-sshm-mlkem-hybrid-kex); same number as ECDH reply. */
+#define NETNOX_SSH_MSG_KEX_HYBRID_REPLY (31u)
 /** @brief SSH message number for userauth request. */
 #define NETNOX_SSH_MSG_USERAUTH_REQUEST (50u)
 /** @brief SSH message number for userauth failure. */
@@ -181,13 +189,27 @@ typedef struct
     uint32_t server_host_key_blob_len;
     uint8_t server_host_key_fingerprint[NETNOX_SSH_HOST_KEY_FINGERPRINT_LEN];
     uint8_t server_host_key_ready;
-    uint8_t session_id[32];
+
+    /* Negotiated algorithms (RFC 4253 section 7.1). */
+    char kex_alg_list[NETNOX_SSH_MAX_ALG_LIST_LEN + 1u]; /**< Local KEX preference list. */
+    uint8_t kex_alg;              /**< noxssh_kex_alg_t of the current/last key exchange. */
+    uint8_t c2s_cipher;           /**< noxssh_cipher_alg_t, client to server. */
+    uint8_t s2c_cipher;           /**< noxssh_cipher_alg_t, server to client. */
+    char host_key_alg[32];        /**< Negotiated server host key algorithm. */
+    uint8_t kex_strict;           /**< Strict KEX (kex-strict-*-v00@openssh.com) active. */
+    uint8_t first_kex_done;       /**< Initial key exchange has completed once. */
+    uint8_t kex_in_progress;      /**< A key exchange is running (no nested KEXINIT). */
+
+    uint8_t session_id[NETNOX_SSH_KEX_HASH_LEN]; /**< H of the first key exchange; never changes. */
     uint8_t session_id_len;
-    uint8_t shared_secret_raw[32];
+    uint8_t exchange_hash[NETNOX_SSH_KEX_HASH_LEN]; /**< H of the latest key exchange. */
+    uint8_t exchange_hash_len;
+    uint8_t kex_k_enc[NETNOX_SSH_KEX_K_ENC_MAX];    /**< Wire-encoded shared secret K. */
+    uint32_t kex_k_enc_len;
     uint8_t c2s_iv[16];
     uint8_t s2c_iv[16];
-    uint8_t c2s_key[16];
-    uint8_t s2c_key[16];
+    uint8_t c2s_key[NETNOX_SSH_CIPHER_KEY_MAX];
+    uint8_t s2c_key[NETNOX_SSH_CIPHER_KEY_MAX];
     uint8_t c2s_mac_key[32];
     uint8_t s2c_mac_key[32];
     uint32_t send_seq;
@@ -198,6 +220,15 @@ typedef struct
     uint32_t pending_newkeys_len;
     uint8_t remote_exit_status_valid;
     uint32_t remote_exit_status;
+
+    /** Packets received while waiting for something else (e.g. channel data during a rekey). */
+    uint8_t defer_buf[NETNOX_SSH_DEFER_BUF_LEN];
+    uint32_t defer_len;
+    uint32_t defer_off;
+    /** Channel data the caller's buffer could not take yet. */
+    uint8_t rx_pending[NETNOX_SSH_MAX_DATA_LEN];
+    uint32_t rx_pending_len;
+    uint32_t rx_pending_off;
 } netnox_ssh_client_t;
 
 extern netnox_return_t netnox_ssh_client_init(netnox_ssh_client_t * client,
@@ -216,6 +247,26 @@ extern netnox_return_t netnox_ssh_client_set_password(netnox_ssh_client_t * clie
                                                       const char * password);
 extern netnox_return_t netnox_ssh_client_set_ed25519_private_key(netnox_ssh_client_t * client,
                                                                  const uint8_t private_key[32]);
+/**
+ * @brief Set the key exchange preference list (comma-separated, most preferred first).
+ *
+ * Every name must be supported by this build, for example
+ * "mlkem768x25519-sha256" to require the post-quantum hybrid or
+ * "mlkem768x25519-sha256,curve25519-sha256" (the default when PQC is built).
+ * Call before netnox_ssh_client_connect().
+ */
+extern netnox_return_t netnox_ssh_client_set_kex_algorithms(netnox_ssh_client_t * client,
+                                                            const char * alg_list);
+/** @brief Name of the negotiated key exchange method, or NULL before the first KEX. */
+extern const char * netnox_ssh_client_get_kex_algorithm(const netnox_ssh_client_t * client);
+/** @brief 1 when the negotiated key exchange is a post-quantum hybrid. */
+extern int netnox_ssh_client_kex_is_post_quantum(const netnox_ssh_client_t * client);
+/** @brief Name of the negotiated client-to-server cipher, or NULL before the first KEX. */
+extern const char * netnox_ssh_client_get_cipher(const netnox_ssh_client_t * client);
+/** @brief Name of the negotiated host key algorithm, or NULL before the first KEX. */
+extern const char * netnox_ssh_client_get_host_key_algorithm(const netnox_ssh_client_t * client);
+/** @brief 1 when strict key exchange (Terrapin mitigation) is in effect. */
+extern int netnox_ssh_client_kex_is_strict(const netnox_ssh_client_t * client);
 extern netnox_return_t netnox_ssh_client_connect(netnox_ssh_client_t * client);
 extern const char * netnox_ssh_client_get_server_ident(const netnox_ssh_client_t * client);
 extern netnox_return_t netnox_ssh_client_get_server_host_key_fingerprint(const netnox_ssh_client_t * client,
@@ -238,6 +289,13 @@ extern netnox_return_t netnox_ssh_client_recv_data(netnox_ssh_client_t * client,
                                                    uint32_t * len);
 extern netnox_return_t netnox_ssh_client_get_remote_exit_status(const netnox_ssh_client_t * client,
                                                                 uint32_t * out_status);
+/**
+ * @brief 1 when received data is buffered inside the client, so
+ *        netnox_ssh_client_recv_data() returns without reading the transport.
+ *
+ * Event loops that wait for socket readability must check this first.
+ */
+extern int netnox_ssh_client_has_buffered_data(const netnox_ssh_client_t * client);
 extern netnox_return_t netnox_ssh_client_close(netnox_ssh_client_t * client);
 
 #endif

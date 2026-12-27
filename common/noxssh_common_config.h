@@ -66,37 +66,81 @@
 #define NETNOX_SSH_MAX_HOST_KEY_BLOB_LEN (2048u)
 #endif
 
-/* KEX algorithm offers / requirements */
+/* Post-quantum hybrid key exchange (mlkem768x25519-sha256). CMake sets this from
+ * NOXSSH_ENABLE_PQC; it needs NoxTLS built with NOXTLS_CFG_FEATURE_ML_KEM=ON. */
+#ifndef NOXSSH_ENABLE_PQC
+#define NOXSSH_ENABLE_PQC 1
+#endif
+/* Streamlined NTRU Prime hybrid key exchange (sntrup761x25519-sha512). CMake sets
+ * this from NOXSSH_ENABLE_SNTRUP761; it needs NoxTLS SHA-512. */
+#ifndef NOXSSH_ENABLE_SNTRUP761
+#define NOXSSH_ENABLE_SNTRUP761 1
+#endif
+
+/* Algorithm offers, most preferred first. Only algorithms NoxSSH implements are
+ * listed: negotiation (RFC 4253 section 7.1) picks the first client entry the
+ * server also offers, so an unimplemented entry could be selected. */
+/* Same order as OpenSSH 10: ML-KEM hybrid, sntrup761 hybrid, then X25519. */
+#if NOXSSH_ENABLE_PQC
+#define NETNOX_SSH_KEX_LIST_MLKEM "mlkem768x25519-sha256,"
+#else
+#define NETNOX_SSH_KEX_LIST_MLKEM ""
+#endif
+#if NOXSSH_ENABLE_SNTRUP761
+#define NETNOX_SSH_KEX_LIST_SNTRUP "sntrup761x25519-sha512,sntrup761x25519-sha512@openssh.com,"
+#else
+#define NETNOX_SSH_KEX_LIST_SNTRUP ""
+#endif
 #ifndef NETNOX_SSH_KEX_ALG_LIST
-#define NETNOX_SSH_KEX_ALG_LIST "curve25519-sha256,diffie-hellman-group14-sha256"
+#define NETNOX_SSH_KEX_ALG_LIST \
+    NETNOX_SSH_KEX_LIST_MLKEM NETNOX_SSH_KEX_LIST_SNTRUP "curve25519-sha256,curve25519-sha256@libssh.org"
 #endif
+/* Client host key algorithms. ssh-rsa (RSA with SHA-1) is still verifiable but no
+ * longer offered by default, matching OpenSSH 8.8+. */
 #ifndef NETNOX_SSH_HOST_KEY_ALG_LIST
-#define NETNOX_SSH_HOST_KEY_ALG_LIST "ssh-ed25519,rsa-sha2-256,ssh-rsa"
+#define NETNOX_SSH_HOST_KEY_ALG_LIST "ssh-ed25519,rsa-sha2-256"
 #endif
+/* AES-256 first: 128-bit security against Grover's search, to match the
+ * post-quantum key exchange. */
 #ifndef NETNOX_SSH_CIPHER_ALG_LIST
-#define NETNOX_SSH_CIPHER_ALG_LIST "aes128-ctr,aes256-ctr,chacha20-poly1305@openssh.com"
+#define NETNOX_SSH_CIPHER_ALG_LIST "aes256-ctr,aes128-ctr"
 #endif
 #ifndef NETNOX_SSH_MAC_ALG_LIST
-#define NETNOX_SSH_MAC_ALG_LIST "hmac-sha2-256,hmac-sha1"
+#define NETNOX_SSH_MAC_ALG_LIST "hmac-sha2-256"
 #endif
 #ifndef NETNOX_SSH_COMPRESSION_ALG_LIST
 #define NETNOX_SSH_COMPRESSION_ALG_LIST "none"
 #endif
 
-#ifndef NETNOX_SSH_REQUIRED_KEX_ALG
-#define NETNOX_SSH_REQUIRED_KEX_ALG "curve25519-sha256"
-#endif
-#ifndef NETNOX_SSH_REQUIRED_HOST_KEY_ALG
-#define NETNOX_SSH_REQUIRED_HOST_KEY_ALG "ssh-ed25519"
-#endif
-#ifndef NETNOX_SSH_REQUIRED_CIPHER_ALG
-#define NETNOX_SSH_REQUIRED_CIPHER_ALG "aes128-ctr"
-#endif
+/* The one MAC and compression method implemented. */
 #ifndef NETNOX_SSH_REQUIRED_MAC_ALG
 #define NETNOX_SSH_REQUIRED_MAC_ALG "hmac-sha2-256"
 #endif
 #ifndef NETNOX_SSH_REQUIRED_COMPRESSION_ALG
 #define NETNOX_SSH_REQUIRED_COMPRESSION_ALG "none"
+#endif
+
+/* Longest algorithm preference list accepted from callers/configuration. */
+#ifndef NETNOX_SSH_MAX_ALG_LIST_LEN
+#define NETNOX_SSH_MAX_ALG_LIST_LEN (255u)
+#endif
+/* Largest exchange hash / session identifier (SHA-512, sntrup761x25519-sha512). */
+#ifndef NETNOX_SSH_KEX_HASH_LEN
+#define NETNOX_SSH_KEX_HASH_LEN (64u)
+#endif
+/* Largest wire-encoded shared secret K (string of a 64-byte SHA-512 hash). */
+#ifndef NETNOX_SSH_KEX_K_ENC_MAX
+#define NETNOX_SSH_KEX_K_ENC_MAX (72u)
+#endif
+/* Largest cipher key (AES-256). */
+#ifndef NETNOX_SSH_CIPHER_KEY_MAX
+#define NETNOX_SSH_CIPHER_KEY_MAX (32u)
+#endif
+/* Client buffer for packets that arrive while it waits for another message (for
+ * example channel data the server sent just before it saw our rekey KEXINIT).
+ * Sized for a full channel window; overflow fails the operation safely. */
+#ifndef NETNOX_SSH_DEFER_BUF_LEN
+#define NETNOX_SSH_DEFER_BUF_LEN (65536u + 4096u)
 #endif
 
 /* Channel/session defaults */

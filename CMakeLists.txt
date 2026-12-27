@@ -37,6 +37,24 @@ endif()
 # Ensure NoxTLS always resolves from repo root (avoid stale cache paths like netnox/noxtls).
 set(NOXTLS_PROJECT_ROOT "${CMAKE_SOURCE_DIR}/noxtls" CACHE PATH "NoxTLS source root" FORCE)
 
+option(NOXSSH_ENABLE_PQC
+       "Post-quantum hybrid key exchange (mlkem768x25519-sha256); builds NoxTLS ML-KEM" ON)
+option(NOXSSH_ENABLE_SNTRUP761
+       "Streamlined NTRU Prime hybrid key exchange (sntrup761x25519-sha512)" ON)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    set(_noxssh_server_default ON)
+else()
+    set(_noxssh_server_default OFF)
+endif()
+option(NOXSSH_BUILD_SERVER
+       "Build the noxsshd server (POSIX: Linux; Cygwin/MSYS2 for development only)"
+       ${_noxssh_server_default})
+
+# NoxTLS feature selection (read by noxtls/CMakeLists.txt before its defaults).
+if(NOXSSH_ENABLE_PQC)
+    set(NOXTLS_CFG_FEATURE_ML_KEM ON)
+endif()
+
 # Build only noxtls as library dependencies for SSH.
 set(BUILD_APPLICATIONS OFF CACHE BOOL "Build NetNox/noxtls demo applications" FORCE)
 set(BUILD_TESTS OFF CACHE BOOL "Build NetNox/noxtls unit tests" FORCE)
@@ -47,8 +65,10 @@ add_subdirectory(noxtls EXCLUDE_FROM_ALL)
 
 add_library(netnox_ssh
     common/noxssh_common.c
+    common/noxssh_kex.c
+    common/noxssh_sntrup761.c
 )
-if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+if(NOXSSH_BUILD_SERVER)
     target_sources(netnox_ssh PRIVATE common/noxssh_server.c)
 endif()
 target_include_directories(netnox_ssh
@@ -61,27 +81,43 @@ target_include_directories(netnox_ssh
         ${CMAKE_SOURCE_DIR}/noxtls/noxtls-lib/encryption
         ${CMAKE_SOURCE_DIR}/noxtls/noxtls-lib/pkc
         ${CMAKE_SOURCE_DIR}/noxtls/noxtls-lib/drbg
+        ${CMAKE_SOURCE_DIR}/noxtls/noxtls-lib/pkc/mlkem
 )
+# NoxTLS 0.4.0 exports its build configuration (NOXTLS_BUILD_CONFIG and the
+# generated noxtls_build_config.h) through these targets, so noxssh compiles the
+# NoxTLS headers with the same feature switches and struct layouts as the library.
 target_link_libraries(netnox_ssh
     PUBLIC
         noxtls_hash
+        noxtls_sha3
         noxtls_pkc
         noxtls_encryption
         noxtls_drbg
         noxtls_common
 )
-# Ensure AES-CTR API prototypes are visible when building the SSH layer.
-target_compile_definitions(netnox_ssh
-    PRIVATE
-        NOXTLS_FEATURE_AES=1
-        NOXTLS_FEATURE_AES_CTR=1
-)
+if(NOXSSH_ENABLE_PQC)
+    target_compile_definitions(netnox_ssh PUBLIC NOXSSH_ENABLE_PQC=1)
+else()
+    target_compile_definitions(netnox_ssh PUBLIC NOXSSH_ENABLE_PQC=0)
+endif()
+if(NOXSSH_ENABLE_SNTRUP761)
+    target_compile_definitions(netnox_ssh PUBLIC NOXSSH_ENABLE_SNTRUP761=1)
+else()
+    target_compile_definitions(netnox_ssh PUBLIC NOXSSH_ENABLE_SNTRUP761=0)
+endif()
 add_subdirectory(client)
-if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+if(NOXSSH_BUILD_SERVER)
     add_subdirectory(server)
 endif()
 
 option(NOXSSH_BUILD_TESTS "Build noxssh unit tests" ON)
+if(NOXSSH_ENABLE_PQC)
+    set(NOXSSH_TEST_DEFAULT_KEX "mlkem768x25519-sha256,curve25519-sha256")
+    set(NOXSSH_TEST_EXPECT_KEX "mlkem768x25519-sha256")
+else()
+    set(NOXSSH_TEST_DEFAULT_KEX "curve25519-sha256")
+    set(NOXSSH_TEST_EXPECT_KEX "curve25519-sha256")
+endif()
 if(NOXSSH_BUILD_TESTS)
     enable_testing()
     add_subdirectory(tests)

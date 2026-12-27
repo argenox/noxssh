@@ -61,6 +61,7 @@ typedef int app_socket_t;
 #include "version.h"
 #include "../noxtls/noxtls_version.h"
 #include "noxssh_common.h"
+#include "noxssh_kex.h"
 
 /** @brief Default username when user@host is not provided. */
 #define NOXSSH_DEFAULT_USER "user"
@@ -125,6 +126,8 @@ typedef struct
     uint32_t server_alive_count_max;
     int has_rekey_interval_sec;
     uint32_t rekey_interval_sec;
+    int has_kex_algorithms;
+    char kex_algorithms[NETNOX_SSH_MAX_ALG_LIST_LEN + 1u];
 } noxssh_ssh_config_t;
 
 /**
@@ -965,6 +968,13 @@ static int noxssh_load_ssh_config_for_host(const char * host_alias, noxssh_ssh_c
             }
             continue;
         }
+        if(noxssh_ascii_equals_ignore_case(key, "KexAlgorithms")) {
+            if(cfg->has_kex_algorithms == 0 && strlen(value) <= NETNOX_SSH_MAX_ALG_LIST_LEN) {
+                memcpy(cfg->kex_algorithms, value, strlen(value) + 1u);
+                cfg->has_kex_algorithms = 1;
+            }
+            continue;
+        }
         if(noxssh_ascii_equals_ignore_case(key, "RekeyInterval")) {
             if(cfg->has_rekey_interval_sec == 0) {
                 char * end_ptr = NULL;
@@ -1340,7 +1350,7 @@ static void noxssh_print_usage(const char * prog)
 {
     printf("%s " NOXSSH_VERSION_STRING "\n", (prog != NULL ? prog : "noxssh"));
     printf("Using NoxTLS Library %s\n", NOXTLS_VERSION_STRING);
-    printf("Usage: %s [-h] [-d|-dd|-ddd] [-T] [--batch] [--strict-host-key] [--strict-host-key-checking mode] [--host-key-pin hex] [--known-hosts-file path] [--ed25519-key hex] [-i identity_file] [--connect-retries n] [--connect-timeout ms] [--io-timeout ms] [--server-alive-interval sec] [--server-alive-count-max n] [--rekey-interval sec] [-p port] [-w password] [user@]host [command]\n", (prog != NULL ? prog : "noxssh"));
+    printf("Usage: %s [-h] [-d|-dd|-ddd] [-T] [--batch] [--strict-host-key] [--strict-host-key-checking mode] [--host-key-pin hex] [--known-hosts-file path] [--ed25519-key hex] [-i identity_file] [--connect-retries n] [--connect-timeout ms] [--io-timeout ms] [--server-alive-interval sec] [--server-alive-count-max n] [--rekey-interval sec] [--kex-algorithms list] [-Q kex] [-p port] [-w password] [user@]host [command]\n", (prog != NULL ? prog : "noxssh"));
     printf("Options:\n");
     printf("  -h, --help     Show this help and exit.\n");
     printf("  -d             Enable basic SSH debug output.\n");
@@ -1360,6 +1370,10 @@ static void noxssh_print_usage(const char * prog)
     printf("  --server-alive-interval sec  Send keepalive every sec of inactivity (default: 0=off).\n");
     printf("  --server-alive-count-max n  Disconnect after n unanswered keepalives (default: 3).\n");
     printf("  --rekey-interval sec      Trigger SSH rekey every sec (default: 0=off).\n");
+    printf("  --kex-algorithms list     Key exchange preference, comma-separated (default: %s).\n",
+           noxssh_kex_default_alg_list());
+    printf("                            Use mlkem768x25519-sha256 alone to require post-quantum key exchange.\n");
+    printf("  -Q kex         List supported key exchange algorithms and exit.\n");
     printf("  -p port        SSH server port (default: 22).\n");
     printf("  -w password   Password (avoid on command line in production).\n");
     printf("Examples:\n");
@@ -1467,6 +1481,10 @@ static int noxssh_wait_socket_or_keepalive(netnox_ssh_client_t * client,
 
     if(client == NULL || conn == NULL) {
         return -1;
+    }
+    /* Packets already buffered by the SSH layer will not make the socket readable. */
+    if(netnox_ssh_client_has_buffered_data(client) != 0) {
+        return 1;
     }
 
     if(wait_ms == 0u) {
@@ -1751,7 +1769,11 @@ static void noxssh_print_channel_output(netnox_ssh_client_t * client,
             return;
         }
         if(rx_len == 0u) {
-            return;
+            /* EOF: keep reading until CLOSE, since exit-status usually follows EOF. */
+            if(client->channel_open == 0u) {
+                return;
+            }
+            continue;
         }
         fwrite(rx_buf, 1u, (size_t)rx_len, stdout);
         fflush(stdout);
@@ -1958,6 +1980,8 @@ int main(int argc, char ** argv)
     int server_alive_count_max_set_cli = 0;
     uint32_t rekey_interval_sec = 0u;
     int rekey_interval_set_cli = 0;
+    char kex_algorithms[NETNOX_SSH_MAX_ALG_LIST_LEN + 1u];
+    int kex_algorithms_set = 0;
     int port_set_cli = 0;
     uint8_t ed25519_private_key[32];
     int ed25519_key_set = 0;
@@ -1971,7 +1995,8 @@ int main(int argc, char ** argv)
     int i = 0;
     noxssh_conn_t conn;
     noxssh_ssh_config_t ssh_cfg;
-    netnox_ssh_client_t client;
+    /* Static: the client context holds packet and rekey buffers (~140 KiB). */
+    static netnox_ssh_client_t client;
     netnox_return_t rc = NETNOX_RETURN_FAILED;
     int app_exit_code = 0;
 
@@ -1992,6 +2017,7 @@ int main(int argc, char ** argv)
     memset(auto_identity_path, 0, sizeof(auto_identity_path));
     memset(known_hosts_file_path, 0, sizeof(known_hosts_file_path));
     memset(pinned_hostkey_hex, 0, sizeof(pinned_hostkey_hex));
+    memset(kex_algorithms, 0, sizeof(kex_algorithms));
     memset(&ssh_cfg, 0, sizeof(ssh_cfg));
     conn.sock = APP_INVALID_SOCKET;
 
@@ -2169,6 +2195,53 @@ int main(int argc, char ** argv)
             rekey_interval_set_cli = 1;
             i++;
             continue;
+        }
+
+        if(strcmp(argv[i], "--kex-algorithms") == 0) {
+            if(i + 1 >= argc) {
+                printf("ERROR: --kex-algorithms requires a comma-separated list.\n");
+                noxssh_print_usage(argv[0]);
+#ifdef _WIN32
+                WSACleanup();
+#endif
+                return 1;
+            }
+            if(strlen(argv[i + 1]) > NETNOX_SSH_MAX_ALG_LIST_LEN ||
+               noxssh_kex_validate_alg_list(argv[i + 1]) != NETNOX_RETURN_SUCCESS) {
+                printf("ERROR: Unsupported --kex-algorithms value: %s (supported: %s)\n",
+                       argv[i + 1], noxssh_kex_default_alg_list());
+#ifdef _WIN32
+                WSACleanup();
+#endif
+                return 1;
+            }
+            memcpy(kex_algorithms, argv[i + 1], strlen(argv[i + 1]) + 1u);
+            kex_algorithms_set = 1;
+            i++;
+            continue;
+        }
+        if(strcmp(argv[i], "-Q") == 0) {
+            const char * list = noxssh_kex_default_alg_list();
+            if(i + 1 >= argc || strcmp(argv[i + 1], "kex") != 0) {
+                printf("ERROR: -Q supports: kex\n");
+#ifdef _WIN32
+                WSACleanup();
+#endif
+                return 1;
+            }
+            while(*list != '\0') {
+                const char * comma = strchr(list, ',');
+                size_t n = (comma != NULL) ? (size_t)(comma - list) : strlen(list);
+                printf("%.*s\n", (int)n, list);
+                list += n;
+                if(*list == ',') {
+                    list++;
+                }
+            }
+#ifdef _WIN32
+            WSACleanup();
+#endif
+            return 0;
         }
 
         if(strcmp(argv[i], "-i") == 0) {
@@ -2420,6 +2493,14 @@ int main(int argc, char ** argv)
         if(rekey_interval_set_cli == 0 && ssh_cfg.has_rekey_interval_sec != 0) {
             rekey_interval_sec = ssh_cfg.rekey_interval_sec;
         }
+        if(kex_algorithms_set == 0 && ssh_cfg.has_kex_algorithms != 0) {
+            if(noxssh_kex_validate_alg_list(ssh_cfg.kex_algorithms) == NETNOX_RETURN_SUCCESS) {
+                memcpy(kex_algorithms, ssh_cfg.kex_algorithms, sizeof(kex_algorithms));
+                kex_algorithms_set = 1;
+            } else {
+                printf("WARNING: Ignoring unsupported KexAlgorithms in ssh config: %s\n", ssh_cfg.kex_algorithms);
+            }
+        }
         if(identity_file_set == 0 && ed25519_key_set == 0 && ssh_cfg.has_identity_file != 0) {
             strncpy(identity_file_path, ssh_cfg.identity_file, NOXSSH_MAX_PATH_LEN - 1u);
             identity_file_path[NOXSSH_MAX_PATH_LEN - 1u] = '\0';
@@ -2516,6 +2597,16 @@ int main(int argc, char ** argv)
 #endif
         return 1;
     }
+    (void)netnox_ssh_client_set_identification(&client, "SSH-2.0-noxssh_" NOXSSH_VERSION_STRING);
+    if(kex_algorithms_set != 0 &&
+       netnox_ssh_client_set_kex_algorithms(&client, kex_algorithms) != NETNOX_RETURN_SUCCESS) {
+        printf("ERROR: Failed to apply key exchange algorithms: %s\n", kex_algorithms);
+        APP_CLOSESOCK(conn.sock);
+#ifdef _WIN32
+        WSACleanup();
+#endif
+        return 1;
+    }
 
     netnox_ssh_client_set_io_callbacks(&client, noxssh_send_cb, noxssh_recv_cb, &conn);
     rc = netnox_ssh_client_connect(&client);
@@ -2531,6 +2622,18 @@ int main(int argc, char ** argv)
     printf("Connected to %s:%u\n", host, (unsigned int)port);
     printf("Server identification: %s\n",
            (netnox_ssh_client_get_server_ident(&client) != NULL) ? netnox_ssh_client_get_server_ident(&client) : "<none>");
+    printf("Key exchange: %s%s, host key: %s, cipher: %s%s\n",
+           netnox_ssh_client_get_kex_algorithm(&client),
+           netnox_ssh_client_kex_is_post_quantum(&client) ? " (post-quantum hybrid)" : "",
+           netnox_ssh_client_get_host_key_algorithm(&client),
+           netnox_ssh_client_get_cipher(&client),
+           netnox_ssh_client_kex_is_strict(&client) ? ", strict KEX" : "");
+#if NOXSSH_ENABLE_PQC
+    if(netnox_ssh_client_kex_is_post_quantum(&client) == 0) {
+        printf("WARNING: connection is not using a post-quantum key exchange algorithm.\n");
+        printf("WARNING: This session may be vulnerable to \"store now, decrypt later\" attacks.\n");
+    }
+#endif
     {
         uint8_t hostkey_fp[NETNOX_SSH_HOST_KEY_FINGERPRINT_LEN];
         uint32_t hostkey_fp_len = (uint32_t)sizeof(hostkey_fp);

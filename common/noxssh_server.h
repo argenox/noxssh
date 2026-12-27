@@ -20,7 +20,9 @@ extern "C" {
  * @brief Server session context (one accepted TCP/stream connection).
  *
  * I/O is supplied via @ref netnox_ssh_server_set_io_callbacks. Cryptographic
- * host identity is an Ed25519 key (RFC 8709 ssh-ed25519).
+ * host identity is an Ed25519 key (RFC 8709 ssh-ed25519). Key exchange is
+ * mlkem768x25519-sha256 (post-quantum hybrid) or curve25519-sha256, with
+ * aes256-ctr / aes128-ctr, hmac-sha2-256 and strict KEX.
  */
 typedef struct netnox_ssh_server
 {
@@ -68,13 +70,23 @@ typedef struct netnox_ssh_server
     uint32_t kexinit_client_payload_len;
     uint32_t kexinit_server_payload_len;
 
-    uint8_t session_id[32];
+    /* Negotiated algorithms (RFC 4253 section 7.1). */
+    char kex_alg_list[NETNOX_SSH_MAX_ALG_LIST_LEN + 1u]; /**< Server KEX preference list. */
+    uint8_t kex_alg;              /**< noxssh_kex_alg_t of the key exchange. */
+    uint8_t c2s_cipher;           /**< noxssh_cipher_alg_t, client to server. */
+    uint8_t s2c_cipher;           /**< noxssh_cipher_alg_t, server to client. */
+    uint8_t kex_strict;           /**< Strict KEX (kex-strict-*-v00@openssh.com) active. */
+
+    uint8_t session_id[NETNOX_SSH_KEX_HASH_LEN];
     uint8_t session_id_len;
-    uint8_t shared_secret_raw[32];
+    uint8_t exchange_hash[NETNOX_SSH_KEX_HASH_LEN];
+    uint8_t exchange_hash_len;
+    uint8_t kex_k_enc[NETNOX_SSH_KEX_K_ENC_MAX];  /**< Wire-encoded shared secret K. */
+    uint32_t kex_k_enc_len;
     uint8_t c2s_iv[16];
     uint8_t s2c_iv[16];
-    uint8_t c2s_key[16];
-    uint8_t s2c_key[16];
+    uint8_t c2s_key[NETNOX_SSH_CIPHER_KEY_MAX];
+    uint8_t s2c_key[NETNOX_SSH_CIPHER_KEY_MAX];
     uint8_t c2s_mac_key[32];
     uint8_t s2c_mac_key[32];
     uint32_t send_seq;
@@ -106,6 +118,17 @@ extern netnox_return_t netnox_ssh_server_generate_host_ed25519_key(netnox_ssh_se
 extern void netnox_ssh_server_set_publickey_callback(netnox_ssh_server_t * server,
                                                      int (*callback)(void *, const char *, const uint8_t [32]),
                                                      void * user_data);
+/**
+ * @brief Set the server's key exchange list (comma-separated, most preferred first).
+ *
+ * Default: mlkem768x25519-sha256,curve25519-sha256,curve25519-sha256@libssh.org
+ * when PQC is built. Pass "mlkem768x25519-sha256" to accept only post-quantum
+ * hybrid clients.
+ */
+extern netnox_return_t netnox_ssh_server_set_kex_algorithms(netnox_ssh_server_t * server,
+                                                            const char * alg_list);
+/** @brief Name of the negotiated key exchange method (after the handshake), or NULL. */
+extern const char * netnox_ssh_server_get_kex_algorithm(const netnox_ssh_server_t * server);
 
 /**
  * @brief Run full handshake and one interactive session (auth, channel, exec/shell requests).

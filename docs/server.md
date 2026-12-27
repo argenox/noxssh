@@ -12,6 +12,24 @@ or root and not writable by group or other users. The key file must be
 regular and at most 64 KiB. Successful sessions use that account's UID,
 GID, groups, home directory, and shell.
 
+## Key exchange and transport
+
+`noxsshd` offers, in order, `mlkem768x25519-sha256` (ML-KEM-768 + X25519
+post-quantum hybrid, the OpenSSH 10 default), `sntrup761x25519-sha512` and
+its `@openssh.com` alias (Streamlined NTRU Prime + X25519, OpenSSH 8.5+),
+`curve25519-sha256` and `curve25519-sha256@libssh.org`, together with strict KEX
+(`kex-strict-s-v00@openssh.com`, the Terrapin mitigation), `aes256-ctr` /
+`aes128-ctr` and `hmac-sha2-256`. Negotiation follows the client's order
+(RFC 4253 section 7.1), so OpenSSH 9.9+ clients and `noxssh` get ML-KEM,
+OpenSSH 8.5 - 9.8 clients get sntrup761, and older clients fall back to
+`curve25519-sha256`.
+
+To accept only post-quantum clients:
+
+```sh
+noxsshd --kex-algorithms mlkem768x25519-sha256,sntrup761x25519-sha512,sntrup761x25519-sha512@openssh.com
+```
+
 Create a protected host key directory before starting the server:
 
 ```sh

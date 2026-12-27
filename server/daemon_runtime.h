@@ -23,6 +23,12 @@ int noxsshd_listen_loop(const char * bind_host,
                         uint16_t port,
                         const uint8_t host_ed25519_seed[32]);
 
+/**
+ * @brief Key exchange list offered to every client (NULL keeps the default,
+ *        post-quantum hybrid first). The string must outlive the listen loop.
+ */
+void noxsshd_set_kex_algorithms(const char * alg_list);
+
 #ifdef __cplusplus
 }
 #endif

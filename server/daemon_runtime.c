@@ -8,6 +8,8 @@
 #include <string.h>
 
 #include "daemon_runtime.h"
+#include "noxssh_kex.h"
+#include "../client/version.h"
 #ifndef _WIN32
 #include "auth_posix.h"
 #endif
@@ -71,6 +73,13 @@ static int32_t noxsshd_recv_cb(void * user_data, uint8_t * data, uint32_t len)
 #endif
 }
 
+static const char * g_noxsshd_kex_algorithms = NULL;
+
+void noxsshd_set_kex_algorithms(const char * alg_list)
+{
+    g_noxsshd_kex_algorithms = alg_list;
+}
+
 static int noxsshd_serve_connection(noxsshd_sock_t client_sock,
                                     const uint8_t host_ed25519_seed[32])
 {
@@ -80,6 +89,11 @@ static int noxsshd_serve_connection(noxsshd_sock_t client_sock,
 
     conn.sock = client_sock;
     if(netnox_ssh_server_init(&srv) != NETNOX_RETURN_SUCCESS) {
+        return 1;
+    }
+    (void)netnox_ssh_server_set_identification(&srv, "SSH-2.0-noxsshd_" NOXSSH_VERSION_STRING);
+    if(g_noxsshd_kex_algorithms != NULL &&
+       netnox_ssh_server_set_kex_algorithms(&srv, g_noxsshd_kex_algorithms) != NETNOX_RETURN_SUCCESS) {
         return 1;
     }
     netnox_ssh_server_set_io_callbacks(&srv, noxsshd_send_cb, noxsshd_recv_cb, &conn);
@@ -92,6 +106,7 @@ static int noxsshd_serve_connection(noxsshd_sock_t client_sock,
 #endif
     rc = netnox_ssh_server_serve_one(&srv);
     netnox_ssh_server_reset(&srv);
+    noxssh_secure_zero(&srv, sizeof(srv)); /* includes the host private key copy */
     return (rc == NETNOX_RETURN_SUCCESS) ? 0 : 1;
 }
 
