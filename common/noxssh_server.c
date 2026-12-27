@@ -503,17 +503,23 @@ static netnox_return_t srv_derive_transport_keys(netnox_ssh_server_t * s)
             return NETNOX_RETURN_FAILED;
         }
     }
-    if(noxssh_kex_derive_key(k_enc, k_enc_len, s->exchange_hash, s->session_id, s->session_id_len,
+    if(noxssh_kex_derive_key((noxssh_kex_alg_t)s->kex_alg, k_enc, k_enc_len, s->exchange_hash, s->exchange_hash_len,
+                             s->session_id, s->session_id_len,
                              (uint8_t)'A', s->c2s_iv, (uint32_t)sizeof(s->c2s_iv)) == NETNOX_RETURN_SUCCESS &&
-       noxssh_kex_derive_key(k_enc, k_enc_len, s->exchange_hash, s->session_id, s->session_id_len,
+       noxssh_kex_derive_key((noxssh_kex_alg_t)s->kex_alg, k_enc, k_enc_len, s->exchange_hash, s->exchange_hash_len,
+                             s->session_id, s->session_id_len,
                              (uint8_t)'B', s->s2c_iv, (uint32_t)sizeof(s->s2c_iv)) == NETNOX_RETURN_SUCCESS &&
-       noxssh_kex_derive_key(k_enc, k_enc_len, s->exchange_hash, s->session_id, s->session_id_len,
+       noxssh_kex_derive_key((noxssh_kex_alg_t)s->kex_alg, k_enc, k_enc_len, s->exchange_hash, s->exchange_hash_len,
+                             s->session_id, s->session_id_len,
                              (uint8_t)'C', s->c2s_key, c2s_key_len) == NETNOX_RETURN_SUCCESS &&
-       noxssh_kex_derive_key(k_enc, k_enc_len, s->exchange_hash, s->session_id, s->session_id_len,
+       noxssh_kex_derive_key((noxssh_kex_alg_t)s->kex_alg, k_enc, k_enc_len, s->exchange_hash, s->exchange_hash_len,
+                             s->session_id, s->session_id_len,
                              (uint8_t)'D', s->s2c_key, s2c_key_len) == NETNOX_RETURN_SUCCESS &&
-       noxssh_kex_derive_key(k_enc, k_enc_len, s->exchange_hash, s->session_id, s->session_id_len,
+       noxssh_kex_derive_key((noxssh_kex_alg_t)s->kex_alg, k_enc, k_enc_len, s->exchange_hash, s->exchange_hash_len,
+                             s->session_id, s->session_id_len,
                              (uint8_t)'E', s->c2s_mac_key, (uint32_t)sizeof(s->c2s_mac_key)) == NETNOX_RETURN_SUCCESS &&
-       noxssh_kex_derive_key(k_enc, k_enc_len, s->exchange_hash, s->session_id, s->session_id_len,
+       noxssh_kex_derive_key((noxssh_kex_alg_t)s->kex_alg, k_enc, k_enc_len, s->exchange_hash, s->exchange_hash_len,
+                             s->session_id, s->session_id_len,
                              (uint8_t)'F', s->s2c_mac_key, (uint32_t)sizeof(s->s2c_mac_key)) == NETNOX_RETURN_SUCCESS) {
         rc = NETNOX_RETURN_SUCCESS;
     }
@@ -859,6 +865,7 @@ static netnox_return_t srv_perform_kex(netnox_ssh_server_t * s)
     uint8_t q_s[NOXSSH_KEX_SERVER_REPLY_MAX];
     uint32_t q_s_len = 0u;
     uint8_t H[NETNOX_SSH_KEX_HASH_LEN];
+    uint32_t h_len = 0u;
     uint8_t sig64[64];
     uint8_t sig_wire[128];
     uint32_t sig_wire_len = 0u;
@@ -891,23 +898,25 @@ static netnox_return_t srv_perform_kex(netnox_ssh_server_t * s)
         return NETNOX_RETURN_FAILED;
     }
     if(srv_build_host_key_blob(s, host_blob, (uint32_t)sizeof(host_blob), &host_blob_len) != NETNOX_RETURN_SUCCESS ||
-       noxssh_kex_exchange_hash(s->client_ident, s->server_ident,
+       noxssh_kex_exchange_hash((noxssh_kex_alg_t)s->kex_alg, s->client_ident, s->server_ident,
                                 s->kexinit_client_payload, s->kexinit_client_payload_len,
                                 s->kexinit_server_payload, s->kexinit_server_payload_len,
                                 host_blob, host_blob_len,
                                 q_c, q_c_len, q_s, q_s_len,
-                                s->kex_k_enc, s->kex_k_enc_len, H) != NETNOX_RETURN_SUCCESS) {
+                                s->kex_k_enc, s->kex_k_enc_len,
+                                H, (uint32_t)sizeof(H), &h_len) != NETNOX_RETURN_SUCCESS) {
         noxssh_secure_zero(s->kex_k_enc, sizeof(s->kex_k_enc));
         s->kex_k_enc_len = 0u;
         return NETNOX_RETURN_FAILED;
     }
     /* The first exchange's H is the session identifier for the whole connection. */
     if(s->session_id_len == 0u) {
-        memcpy(s->session_id, H, sizeof(H));
-        s->session_id_len = (uint8_t)sizeof(H);
+        memcpy(s->session_id, H, h_len);
+        s->session_id_len = (uint8_t)h_len;
     }
-    memcpy(s->exchange_hash, H, sizeof(H));
-    if(noxtls_ed25519_sign(s->host_ed25519_sk, H, (uint32_t)sizeof(H), sig64) != NOXTLS_RETURN_SUCCESS) {
+    memcpy(s->exchange_hash, H, h_len);
+    s->exchange_hash_len = (uint8_t)h_len;
+    if(noxtls_ed25519_sign(s->host_ed25519_sk, H, h_len, sig64) != NOXTLS_RETURN_SUCCESS) {
         return NETNOX_RETURN_FAILED;
     }
     {

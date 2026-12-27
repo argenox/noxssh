@@ -43,6 +43,9 @@
 #error "NOXSSH_ENABLE_PQC requires NoxTLS built with NOXTLS_CFG_FEATURE_ML_KEM=ON"
 #endif
 #endif
+#if NOXSSH_ENABLE_SNTRUP761
+#include "noxssh_sntrup761.h"
+#endif
 
 void noxssh_secure_zero(void * ptr, size_t len)
 {
@@ -82,6 +85,12 @@ noxssh_kex_alg_t noxssh_kex_alg_from_name(const uint8_t * name, uint32_t name_le
         return NOXSSH_KEX_MLKEM768X25519_SHA256;
     }
 #endif
+#if NOXSSH_ENABLE_SNTRUP761
+    if(noxssh_name_equals(name, name_len, NOXSSH_KEX_NAME_SNTRUP761X25519) ||
+       noxssh_name_equals(name, name_len, NOXSSH_KEX_NAME_SNTRUP761X25519_OPENSSH)) {
+        return NOXSSH_KEX_SNTRUP761X25519_SHA512;
+    }
+#endif
     return NOXSSH_KEX_NONE;
 }
 
@@ -92,6 +101,8 @@ const char * noxssh_kex_alg_name(noxssh_kex_alg_t alg)
         return NOXSSH_KEX_NAME_CURVE25519;
     case NOXSSH_KEX_MLKEM768X25519_SHA256:
         return NOXSSH_KEX_NAME_MLKEM768X25519;
+    case NOXSSH_KEX_SNTRUP761X25519_SHA512:
+        return NOXSSH_KEX_NAME_SNTRUP761X25519;
     default:
         return "none";
     }
@@ -99,7 +110,26 @@ const char * noxssh_kex_alg_name(noxssh_kex_alg_t alg)
 
 int noxssh_kex_alg_is_pq(noxssh_kex_alg_t alg)
 {
-    return (alg == NOXSSH_KEX_MLKEM768X25519_SHA256) ? 1 : 0;
+    return (alg == NOXSSH_KEX_MLKEM768X25519_SHA256 || alg == NOXSSH_KEX_SNTRUP761X25519_SHA512) ? 1 : 0;
+}
+
+uint32_t noxssh_kex_hash_len(noxssh_kex_alg_t alg)
+{
+    switch(alg) {
+    case NOXSSH_KEX_CURVE25519_SHA256:
+    case NOXSSH_KEX_MLKEM768X25519_SHA256:
+        return 32u;
+    case NOXSSH_KEX_SNTRUP761X25519_SHA512:
+        return 64u;
+    default:
+        return 0u;
+    }
+}
+
+/** @brief NoxTLS hash selector for a method (SHA-256 unless the method says otherwise). */
+static noxtls_hash_algos_t noxssh_kex_hash_algo(noxssh_kex_alg_t alg)
+{
+    return (alg == NOXSSH_KEX_SNTRUP761X25519_SHA512) ? NOXTLS_HASH_SHA_512 : NOXTLS_HASH_SHA_256;
 }
 
 noxssh_cipher_alg_t noxssh_cipher_from_name(const uint8_t * name, uint32_t name_len)
@@ -285,21 +315,22 @@ static netnox_return_t noxssh_kex_encode_string(const uint8_t * in, uint32_t in_
     return NETNOX_RETURN_SUCCESS;
 }
 
-#if NOXSSH_ENABLE_PQC
-/** @brief K = string(SHA-256(K_PQ || K_CL)) for mlkem768x25519-sha256. */
-static netnox_return_t noxssh_kex_hybrid_k(const uint8_t k_pq[NOXSSH_MLKEM_SS_LEN],
+#if NOXSSH_ENABLE_PQC || NOXSSH_ENABLE_SNTRUP761
+/** @brief Hybrid K = string(HASH(K_PQ || K_CL)), HASH being the method's hash (32-byte K_PQ). */
+static netnox_return_t noxssh_kex_hybrid_k(noxssh_kex_alg_t alg,
+                                           const uint8_t k_pq[32],
                                            const uint8_t k_cl[NOXSSH_X25519_LEN],
                                            uint8_t * out_k_enc, uint32_t out_max, uint32_t * out_len)
 {
     noxtls_sha_ctx_t ctx;
-    uint8_t digest[NOXSSH_KEX_HASH_LEN];
+    uint8_t digest[NOXSSH_KEX_HASH_MAX];
     netnox_return_t rc = NETNOX_RETURN_FAILED;
 
-    if(noxtls_sha_init(&ctx, NOXTLS_HASH_SHA_256) == NOXTLS_RETURN_SUCCESS &&
-       noxtls_sha_update(&ctx, k_pq, NOXSSH_MLKEM_SS_LEN) == NOXTLS_RETURN_SUCCESS &&
+    if(noxtls_sha_init(&ctx, noxssh_kex_hash_algo(alg)) == NOXTLS_RETURN_SUCCESS &&
+       noxtls_sha_update(&ctx, k_pq, 32u) == NOXTLS_RETURN_SUCCESS &&
        noxtls_sha_update(&ctx, k_cl, NOXSSH_X25519_LEN) == NOXTLS_RETURN_SUCCESS &&
        noxtls_sha_finish(&ctx, digest) == NOXTLS_RETURN_SUCCESS) {
-        rc = noxssh_kex_encode_string(digest, NOXSSH_KEX_HASH_LEN, out_k_enc, out_max, out_len);
+        rc = noxssh_kex_encode_string(digest, noxssh_kex_hash_len(alg), out_k_enc, out_max, out_len);
     }
     noxssh_secure_zero(digest, sizeof(digest));
     noxssh_secure_zero(&ctx, sizeof(ctx));
@@ -350,6 +381,23 @@ netnox_return_t noxssh_kex_client_init(noxssh_kex_client_state_t * state,
         return NETNOX_RETURN_SUCCESS;
     }
 #endif
+#if NOXSSH_ENABLE_SNTRUP761
+    if(alg == NOXSSH_KEX_SNTRUP761X25519_SHA512) {
+        if(out_max < NOXSSH_SNTRUP761_PUBLIC_LEN + NOXSSH_X25519_LEN) {
+            noxssh_kex_client_abort(state);
+            return NETNOX_RETURN_BAD_PARAM;
+        }
+        if(noxssh_sntrup761_keygen(state->sntrup_pk, state->sntrup_sk) != NETNOX_RETURN_SUCCESS) {
+            noxssh_kex_client_abort(state);
+            return NETNOX_RETURN_FAILED;
+        }
+        /* C_INIT = sntrup761 public key || X25519 public key. */
+        memcpy(out_init, state->sntrup_pk, NOXSSH_SNTRUP761_PUBLIC_LEN);
+        memcpy(out_init + NOXSSH_SNTRUP761_PUBLIC_LEN, state->x25519_pk, NOXSSH_X25519_LEN);
+        *out_len = NOXSSH_SNTRUP761_PUBLIC_LEN + NOXSSH_X25519_LEN;
+        return NETNOX_RETURN_SUCCESS;
+    }
+#endif
     noxssh_kex_client_abort(state);
     return NETNOX_RETURN_BAD_PARAM;
 }
@@ -380,7 +428,19 @@ netnox_return_t noxssh_kex_client_finish(noxssh_kex_client_state_t * state,
            noxtls_mlkem_decaps_ex(NOXTLS_MLKEM_768, state->mlkem_pk, state->mlkem_sk,
                                   server_reply, NOXSSH_MLKEM768_CT_LEN, k_pq) == NOXTLS_RETURN_SUCCESS &&
            noxtls_x25519_shared_secret(state->x25519_sk, server_reply + NOXSSH_MLKEM768_CT_LEN, k_cl) == NOXTLS_RETURN_SUCCESS) {
-            rc = noxssh_kex_hybrid_k(k_pq, k_cl, out_k_enc, out_max, out_k_enc_len);
+            rc = noxssh_kex_hybrid_k(state->alg, k_pq, k_cl, out_k_enc, out_max, out_k_enc_len);
+        }
+        noxssh_secure_zero(k_pq, sizeof(k_pq));
+    }
+#endif
+#if NOXSSH_ENABLE_SNTRUP761
+    else if(state->alg == NOXSSH_KEX_SNTRUP761X25519_SHA512) {
+        uint8_t k_pq[32];
+        /* S_REPLY = sntrup761 ciphertext || X25519 public key. */
+        if(server_reply_len == NOXSSH_SNTRUP761_CIPHER_LEN + NOXSSH_X25519_LEN &&
+           noxssh_sntrup761_dec(k_pq, server_reply, state->sntrup_sk) == NETNOX_RETURN_SUCCESS &&
+           noxtls_x25519_shared_secret(state->x25519_sk, server_reply + NOXSSH_SNTRUP761_CIPHER_LEN, k_cl) == NOXTLS_RETURN_SUCCESS) {
+            rc = noxssh_kex_hybrid_k(state->alg, k_pq, k_cl, out_k_enc, out_max, out_k_enc_len);
         }
         noxssh_secure_zero(k_pq, sizeof(k_pq));
     }
@@ -433,9 +493,25 @@ netnox_return_t noxssh_kex_server_reply(noxssh_kex_alg_t alg,
                                   out_reply, k_pq) == NOXTLS_RETURN_SUCCESS &&
            noxtls_x25519_generate_key(sk, pk) == NOXTLS_RETURN_SUCCESS &&
            noxtls_x25519_shared_secret(sk, client_init + NOXSSH_MLKEM768_PK_LEN, k_cl) == NOXTLS_RETURN_SUCCESS &&
-           noxssh_kex_hybrid_k(k_pq, k_cl, out_k_enc, k_enc_max, out_k_enc_len) == NETNOX_RETURN_SUCCESS) {
+           noxssh_kex_hybrid_k(alg, k_pq, k_cl, out_k_enc, k_enc_max, out_k_enc_len) == NETNOX_RETURN_SUCCESS) {
             memcpy(out_reply + NOXSSH_MLKEM768_CT_LEN, pk, NOXSSH_X25519_LEN);
             *out_reply_len = NOXSSH_MLKEM768_CT_LEN + NOXSSH_X25519_LEN;
+            rc = NETNOX_RETURN_SUCCESS;
+        }
+        noxssh_secure_zero(k_pq, sizeof(k_pq));
+    }
+#endif
+#if NOXSSH_ENABLE_SNTRUP761
+    else if(alg == NOXSSH_KEX_SNTRUP761X25519_SHA512) {
+        uint8_t k_pq[32];
+        if(client_init_len == NOXSSH_SNTRUP761_PUBLIC_LEN + NOXSSH_X25519_LEN &&
+           reply_max >= NOXSSH_SNTRUP761_CIPHER_LEN + NOXSSH_X25519_LEN &&
+           noxssh_sntrup761_enc(out_reply, k_pq, client_init) == NETNOX_RETURN_SUCCESS &&
+           noxtls_x25519_generate_key(sk, pk) == NOXTLS_RETURN_SUCCESS &&
+           noxtls_x25519_shared_secret(sk, client_init + NOXSSH_SNTRUP761_PUBLIC_LEN, k_cl) == NOXTLS_RETURN_SUCCESS &&
+           noxssh_kex_hybrid_k(alg, k_pq, k_cl, out_k_enc, k_enc_max, out_k_enc_len) == NETNOX_RETURN_SUCCESS) {
+            memcpy(out_reply + NOXSSH_SNTRUP761_CIPHER_LEN, pk, NOXSSH_X25519_LEN);
+            *out_reply_len = NOXSSH_SNTRUP761_CIPHER_LEN + NOXSSH_X25519_LEN;
             rc = NETNOX_RETURN_SUCCESS;
         }
         noxssh_secure_zero(k_pq, sizeof(k_pq));
@@ -468,23 +544,26 @@ static int noxssh_sha_update_string(noxtls_sha_ctx_t * ctx, const uint8_t * data
     return 1;
 }
 
-netnox_return_t noxssh_kex_exchange_hash(const char * v_c, const char * v_s,
+netnox_return_t noxssh_kex_exchange_hash(noxssh_kex_alg_t alg,
+                                         const char * v_c, const char * v_s,
                                          const uint8_t * i_c, uint32_t i_c_len,
                                          const uint8_t * i_s, uint32_t i_s_len,
                                          const uint8_t * k_s, uint32_t k_s_len,
                                          const uint8_t * q_c, uint32_t q_c_len,
                                          const uint8_t * q_s, uint32_t q_s_len,
                                          const uint8_t * k_enc, uint32_t k_enc_len,
-                                         uint8_t out_h[NOXSSH_KEX_HASH_LEN])
+                                         uint8_t * out_h, uint32_t out_max, uint32_t * out_h_len)
 {
     noxtls_sha_ctx_t ctx;
     int ok = 0;
+    uint32_t h_len = noxssh_kex_hash_len(alg);
 
     if(v_c == NULL || v_s == NULL || i_c == NULL || i_s == NULL || k_s == NULL ||
-       q_c == NULL || q_s == NULL || k_enc == NULL || k_enc_len == 0u || out_h == NULL) {
+       q_c == NULL || q_s == NULL || k_enc == NULL || k_enc_len == 0u || out_h == NULL ||
+       out_h_len == NULL || h_len == 0u || out_max < h_len) {
         return NETNOX_RETURN_BAD_PARAM;
     }
-    ok = (noxtls_sha_init(&ctx, NOXTLS_HASH_SHA_256) == NOXTLS_RETURN_SUCCESS) &&
+    ok = (noxtls_sha_init(&ctx, noxssh_kex_hash_algo(alg)) == NOXTLS_RETURN_SUCCESS) &&
          noxssh_sha_update_string(&ctx, (const uint8_t *)v_c, (uint32_t)strlen(v_c)) &&
          noxssh_sha_update_string(&ctx, (const uint8_t *)v_s, (uint32_t)strlen(v_s)) &&
          noxssh_sha_update_string(&ctx, i_c, i_c_len) &&
@@ -495,36 +574,43 @@ netnox_return_t noxssh_kex_exchange_hash(const char * v_c, const char * v_s,
          (noxtls_sha_update(&ctx, k_enc, k_enc_len) == NOXTLS_RETURN_SUCCESS) &&
          (noxtls_sha_finish(&ctx, out_h) == NOXTLS_RETURN_SUCCESS);
     noxssh_secure_zero(&ctx, sizeof(ctx));
-    return ok ? NETNOX_RETURN_SUCCESS : NETNOX_RETURN_FAILED;
+    if(!ok) {
+        return NETNOX_RETURN_FAILED;
+    }
+    *out_h_len = h_len;
+    return NETNOX_RETURN_SUCCESS;
 }
 
-netnox_return_t noxssh_kex_derive_key(const uint8_t * k_enc, uint32_t k_enc_len,
-                                      const uint8_t h[NOXSSH_KEX_HASH_LEN],
+netnox_return_t noxssh_kex_derive_key(noxssh_kex_alg_t alg,
+                                      const uint8_t * k_enc, uint32_t k_enc_len,
+                                      const uint8_t * h, uint32_t h_len,
                                       const uint8_t * session_id, uint32_t session_id_len,
                                       uint8_t selector,
                                       uint8_t * out, uint32_t out_len)
 {
     noxtls_sha_ctx_t ctx;
-    uint8_t digest[NOXSSH_KEX_HASH_LEN];
+    uint8_t digest[NOXSSH_KEX_HASH_MAX];
     uint32_t produced = 0u;
+    uint32_t dlen = noxssh_kex_hash_len(alg);
+    noxtls_hash_algos_t halg = noxssh_kex_hash_algo(alg);
     int ok = 0;
 
-    if(k_enc == NULL || k_enc_len == 0u || h == NULL || session_id == NULL || session_id_len == 0u ||
-       out == NULL || out_len == 0u) {
+    if(k_enc == NULL || k_enc_len == 0u || h == NULL || h_len == 0u || session_id == NULL || session_id_len == 0u ||
+       out == NULL || out_len == 0u || dlen == 0u) {
         return NETNOX_RETURN_BAD_PARAM;
     }
 
     /* K1 = HASH(K || H || X || session_id) */
-    ok = (noxtls_sha_init(&ctx, NOXTLS_HASH_SHA_256) == NOXTLS_RETURN_SUCCESS) &&
+    ok = (noxtls_sha_init(&ctx, halg) == NOXTLS_RETURN_SUCCESS) &&
          (noxtls_sha_update(&ctx, k_enc, k_enc_len) == NOXTLS_RETURN_SUCCESS) &&
-         (noxtls_sha_update(&ctx, h, NOXSSH_KEX_HASH_LEN) == NOXTLS_RETURN_SUCCESS) &&
+         (noxtls_sha_update(&ctx, h, h_len) == NOXTLS_RETURN_SUCCESS) &&
          (noxtls_sha_update(&ctx, &selector, 1u) == NOXTLS_RETURN_SUCCESS) &&
          (noxtls_sha_update(&ctx, session_id, session_id_len) == NOXTLS_RETURN_SUCCESS) &&
          (noxtls_sha_finish(&ctx, digest) == NOXTLS_RETURN_SUCCESS);
     while(ok) {
         uint32_t take = out_len - produced;
-        if(take > NOXSSH_KEX_HASH_LEN) {
-            take = NOXSSH_KEX_HASH_LEN;
+        if(take > dlen) {
+            take = dlen;
         }
         memcpy(out + produced, digest, take);
         produced += take;
@@ -532,9 +618,9 @@ netnox_return_t noxssh_kex_derive_key(const uint8_t * k_enc, uint32_t k_enc_len,
             break;
         }
         /* Kn = HASH(K || H || K1 || ... || Kn-1) */
-        ok = (noxtls_sha_init(&ctx, NOXTLS_HASH_SHA_256) == NOXTLS_RETURN_SUCCESS) &&
+        ok = (noxtls_sha_init(&ctx, halg) == NOXTLS_RETURN_SUCCESS) &&
              (noxtls_sha_update(&ctx, k_enc, k_enc_len) == NOXTLS_RETURN_SUCCESS) &&
-             (noxtls_sha_update(&ctx, h, NOXSSH_KEX_HASH_LEN) == NOXTLS_RETURN_SUCCESS) &&
+             (noxtls_sha_update(&ctx, h, h_len) == NOXTLS_RETURN_SUCCESS) &&
              (noxtls_sha_update(&ctx, out, produced) == NOXTLS_RETURN_SUCCESS) &&
              (noxtls_sha_finish(&ctx, digest) == NOXTLS_RETURN_SUCCESS);
     }

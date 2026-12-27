@@ -965,17 +965,23 @@ static netnox_return_t netnox_ssh_derive_transport_keys(netnox_ssh_client_t * cl
 
     noxssh_secure_zero(client->c2s_key, sizeof(client->c2s_key));
     noxssh_secure_zero(client->s2c_key, sizeof(client->s2c_key));
-    if(noxssh_kex_derive_key(k_enc, k_enc_len, client->exchange_hash, client->session_id, client->session_id_len,
+    if(noxssh_kex_derive_key(neg->kex, k_enc, k_enc_len, client->exchange_hash, client->exchange_hash_len,
+                             client->session_id, client->session_id_len,
                              (uint8_t)'A', client->c2s_iv, (uint32_t)sizeof(client->c2s_iv)) == NETNOX_RETURN_SUCCESS &&
-       noxssh_kex_derive_key(k_enc, k_enc_len, client->exchange_hash, client->session_id, client->session_id_len,
+       noxssh_kex_derive_key(neg->kex, k_enc, k_enc_len, client->exchange_hash, client->exchange_hash_len,
+                             client->session_id, client->session_id_len,
                              (uint8_t)'B', client->s2c_iv, (uint32_t)sizeof(client->s2c_iv)) == NETNOX_RETURN_SUCCESS &&
-       noxssh_kex_derive_key(k_enc, k_enc_len, client->exchange_hash, client->session_id, client->session_id_len,
+       noxssh_kex_derive_key(neg->kex, k_enc, k_enc_len, client->exchange_hash, client->exchange_hash_len,
+                             client->session_id, client->session_id_len,
                              (uint8_t)'C', client->c2s_key, c2s_key_len) == NETNOX_RETURN_SUCCESS &&
-       noxssh_kex_derive_key(k_enc, k_enc_len, client->exchange_hash, client->session_id, client->session_id_len,
+       noxssh_kex_derive_key(neg->kex, k_enc, k_enc_len, client->exchange_hash, client->exchange_hash_len,
+                             client->session_id, client->session_id_len,
                              (uint8_t)'D', client->s2c_key, s2c_key_len) == NETNOX_RETURN_SUCCESS &&
-       noxssh_kex_derive_key(k_enc, k_enc_len, client->exchange_hash, client->session_id, client->session_id_len,
+       noxssh_kex_derive_key(neg->kex, k_enc, k_enc_len, client->exchange_hash, client->exchange_hash_len,
+                             client->session_id, client->session_id_len,
                              (uint8_t)'E', client->c2s_mac_key, (uint32_t)sizeof(client->c2s_mac_key)) == NETNOX_RETURN_SUCCESS &&
-       noxssh_kex_derive_key(k_enc, k_enc_len, client->exchange_hash, client->session_id, client->session_id_len,
+       noxssh_kex_derive_key(neg->kex, k_enc, k_enc_len, client->exchange_hash, client->exchange_hash_len,
+                             client->session_id, client->session_id_len,
                              (uint8_t)'F', client->s2c_mac_key, (uint32_t)sizeof(client->s2c_mac_key)) == NETNOX_RETURN_SUCCESS) {
         rc = NETNOX_RETURN_SUCCESS;
     }
@@ -990,7 +996,7 @@ static netnox_return_t netnox_ssh_derive_transport_keys(netnox_ssh_client_t * cl
     memcpy(client->c2s_counter, client->c2s_iv, NETNOX_SSH_AES_BLOCK_LEN);
     memcpy(client->s2c_counter, client->s2c_iv, NETNOX_SSH_AES_BLOCK_LEN);
     netnox_ssh_debug_hex("session_id", client->session_id, client->session_id_len);
-    netnox_ssh_debug_hex("exchange hash (H)", client->exchange_hash, (uint32_t)sizeof(client->exchange_hash));
+    netnox_ssh_debug_hex("exchange hash (H)", client->exchange_hash, client->exchange_hash_len);
     return NETNOX_RETURN_SUCCESS;
 }
 
@@ -1026,6 +1032,7 @@ static netnox_return_t netnox_ssh_perform_kex(netnox_ssh_client_t * client)
     const uint8_t * sig_h = NULL;
     uint32_t sig_h_len = 0u;
     uint8_t h[NETNOX_SSH_KEX_HASH_LEN];
+    uint32_t h_len = 0u;
     uint8_t newkeys_payload[1];
 
     if(client == NULL || client->kexinit_exchanged == 0u) {
@@ -1085,14 +1092,15 @@ static netnox_return_t netnox_ssh_perform_kex(netnox_ssh_client_t * client)
         client->kex_in_progress = 0u;
         return NETNOX_RETURN_FAILED;
     }
-    if(noxssh_kex_exchange_hash(client->client_ident, client->server_ident,
+    if(noxssh_kex_exchange_hash(neg.kex, client->client_ident, client->server_ident,
                                 client->kexinit_client_payload, client->kexinit_client_payload_len,
                                 client->kexinit_server_payload, client->kexinit_server_payload_len,
                                 host_key_blob, host_key_blob_len,
                                 q_c, q_c_len, q_s, q_s_len,
-                                client->kex_k_enc, client->kex_k_enc_len, h) != NETNOX_RETURN_SUCCESS ||
+                                client->kex_k_enc, client->kex_k_enc_len,
+                                h, (uint32_t)sizeof(h), &h_len) != NETNOX_RETURN_SUCCESS ||
        netnox_ssh_verify_server_host_key_signature(neg.host_key_alg, host_key_blob, host_key_blob_len,
-                                                   sig_h, sig_h_len, h, (uint32_t)sizeof(h)) != NETNOX_RETURN_SUCCESS) {
+                                                   sig_h, sig_h_len, h, h_len) != NETNOX_RETURN_SUCCESS) {
         SSH_DEBUG("kex: exchange hash signature verification failed");
         noxssh_secure_zero(client->kex_k_enc, sizeof(client->kex_k_enc));
         client->kex_k_enc_len = 0u;
@@ -1109,11 +1117,12 @@ static netnox_return_t netnox_ssh_perform_kex(netnox_ssh_client_t * client)
         }
         client->server_host_key_ready = 1u;
         /* RFC 4253 section 7.2: the session identifier is H of the first exchange and never changes. */
-        memcpy(client->session_id, h, sizeof(h));
-        client->session_id_len = (uint8_t)sizeof(h);
+        memcpy(client->session_id, h, h_len);
+        client->session_id_len = (uint8_t)h_len;
         (void)netnox_ssh_copy_string(client->host_key_alg, (uint16_t)sizeof(client->host_key_alg), neg.host_key_alg);
     }
-    memcpy(client->exchange_hash, h, sizeof(h));
+    memcpy(client->exchange_hash, h, h_len);
+    client->exchange_hash_len = (uint8_t)h_len;
 
     newkeys_payload[0] = NETNOX_SSH_MSG_NEWKEYS;
     if(netnox_ssh_send_packet(client, newkeys_payload, 1u) != NETNOX_RETURN_SUCCESS) {

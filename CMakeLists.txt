@@ -39,6 +39,8 @@ set(NOXTLS_PROJECT_ROOT "${CMAKE_SOURCE_DIR}/noxtls" CACHE PATH "NoxTLS source r
 
 option(NOXSSH_ENABLE_PQC
        "Post-quantum hybrid key exchange (mlkem768x25519-sha256); builds NoxTLS ML-KEM" ON)
+option(NOXSSH_ENABLE_SNTRUP761
+       "Streamlined NTRU Prime hybrid key exchange (sntrup761x25519-sha512)" ON)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     set(_noxssh_server_default ON)
 else()
@@ -64,6 +66,7 @@ add_subdirectory(noxtls EXCLUDE_FROM_ALL)
 add_library(netnox_ssh
     common/noxssh_common.c
     common/noxssh_kex.c
+    common/noxssh_sntrup761.c
 )
 if(NOXSSH_BUILD_SERVER)
     target_sources(netnox_ssh PRIVATE common/noxssh_server.c)
@@ -96,6 +99,11 @@ if(NOXSSH_ENABLE_PQC)
     target_compile_definitions(netnox_ssh PUBLIC NOXSSH_ENABLE_PQC=1)
 else()
     target_compile_definitions(netnox_ssh PUBLIC NOXSSH_ENABLE_PQC=0)
+endif()
+if(NOXSSH_ENABLE_SNTRUP761)
+    target_compile_definitions(netnox_ssh PUBLIC NOXSSH_ENABLE_SNTRUP761=1)
+else()
+    target_compile_definitions(netnox_ssh PUBLIC NOXSSH_ENABLE_SNTRUP761=0)
 endif()
 add_subdirectory(client)
 if(NOXSSH_BUILD_SERVER)

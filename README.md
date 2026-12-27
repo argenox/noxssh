@@ -19,7 +19,7 @@ The opt-in Linux SSH server is documented in [docs/server.md](docs/server.md).
 ## Features
 
 - **SSH-2 client** — Version exchange, RFC 4253 algorithm negotiation, key exchange, rekeying, and session channels with flow control
-- **Post-quantum key exchange** — `mlkem768x25519-sha256` (ML-KEM-768, FIPS 203, hybridized with X25519; interoperable with OpenSSH 9.9+, where it is the default since 10.0). Protects recorded sessions against "store now, decrypt later" attacks by a future quantum computer. Classical `curve25519-sha256` remains available as a fallback.
+- **Post-quantum key exchange** — `mlkem768x25519-sha256` (ML-KEM-768, FIPS 203, hybridized with X25519; interoperable with OpenSSH 9.9+, where it is the default since 10.0). Protects recorded sessions against "store now, decrypt later" attacks by a future quantum computer. Also `sntrup761x25519-sha512` (Streamlined NTRU Prime + X25519, OpenSSH 8.5+, also accepted as `sntrup761x25519-sha512@openssh.com`), a lattice KEM from a different design family, for peers that do not have ML-KEM yet. Classical `curve25519-sha256` remains available as a fallback.
 - **Strict key exchange** — `kex-strict-c/s-v00@openssh.com` (Terrapin, CVE-2023-48795 mitigation)
 - **AES-256-CTR** preferred over AES-128-CTR, with HMAC-SHA2-256
 - **Host keys** — `ssh-ed25519` and `rsa-sha2-256`, with TOFU `known_hosts`, pinning, and rejection of a host key change during rekey
@@ -101,6 +101,7 @@ Usage: noxssh [-h] [-d|-dd|-ddd] [-T] [--batch] [--strict-host-key] [--strict-ho
 | `noxssh --server-alive-interval 30 --server-alive-count-max 3 user@example.com` | Drop dead idle sessions after 3 unanswered keepalives |
 | `noxssh --rekey-interval 900 user@example.com` | Trigger transport key re-exchange every 15 minutes |
 | `noxssh --kex-algorithms mlkem768x25519-sha256 user@example.com` | Require post-quantum hybrid key exchange (fail if the server lacks it) |
+| `noxssh --kex-algorithms sntrup761x25519-sha512 user@example.com` | Streamlined NTRU Prime hybrid (for example with OpenSSH 8.5 - 9.8 servers) |
 | `noxssh --kex-algorithms curve25519-sha256 user@example.com` | Classical X25519 only |
 | `noxssh -Q kex` | List supported key exchange algorithms |
 | `noxssh --batch --connect-retries 3 --connect-timeout 5000 --io-timeout 10000 user@example.com "uptime"` | Non-interactive mode with retries and timeouts |
@@ -130,7 +131,7 @@ Like OpenSSH 10.1+, it warns when a connection falls back to a key exchange that
 
 | Category | Algorithms (preference order) |
 |---|---|
-| Key exchange | `mlkem768x25519-sha256`, `curve25519-sha256`, `curve25519-sha256@libssh.org` (+ `kex-strict-c-v00@openssh.com`) |
+| Key exchange | `mlkem768x25519-sha256`, `sntrup761x25519-sha512`, `sntrup761x25519-sha512@openssh.com`, `curve25519-sha256`, `curve25519-sha256@libssh.org` (+ `kex-strict-c-v00@openssh.com`) |
 | Host key | `ssh-ed25519`, `rsa-sha2-256` (client); `ssh-ed25519` (server) |
 | Cipher | `aes256-ctr`, `aes128-ctr` |
 | MAC | `hmac-sha2-256` |
@@ -151,8 +152,10 @@ noxssh/
 │   ├── noxssh_common.c     # Client protocol (transport, auth, channels)
 │   ├── noxssh_common.h
 │   ├── noxssh_common_config.h
-│   ├── noxssh_kex.c        # Shared key exchange: negotiation, ML-KEM/X25519, hash, key derivation
+│   ├── noxssh_kex.c        # Shared key exchange: negotiation, ML-KEM/sntrup761/X25519, hash, key derivation
 │   ├── noxssh_kex.h
+│   ├── noxssh_sntrup761.c  # Streamlined NTRU Prime sntrup761 KEM (constant time)
+│   ├── noxssh_sntrup761.h
 │   └── noxssh_server.c     # noxsshd protocol engine (POSIX)
 ├── server/                 # noxsshd daemon (Linux)
 ├── tests/                  # CTest unit and loopback tests
@@ -182,8 +185,9 @@ The **noxssh_common** module provides a C API for SSH-2 client behavior without 
 | CMake option | Default | Meaning |
 |---|---|---|
 | `NOXSSH_ENABLE_PQC` | `ON` | Build ML-KEM in NoxTLS and offer `mlkem768x25519-sha256` |
+| `NOXSSH_ENABLE_SNTRUP761` | `ON` | Offer `sntrup761x25519-sha512` (built-in sntrup761; needs NoxTLS SHA-512) |
 | `NOXSSH_BUILD_SERVER` | `ON` on Linux | Build `noxsshd` (Cygwin/MSYS2 builds are for development only) |
-| `NOXSSH_BUILD_TESTS` | `ON` | Build the CTest suite (`test_kex` everywhere; client/server loopback where the server builds) |
+| `NOXSSH_BUILD_TESTS` | `ON` | Build the CTest suite (`test_kex` and `test_sntrup761` everywhere; client/server loopback where the server builds) |
 
 See `common/noxssh_common.h` for function and context documentation.
 

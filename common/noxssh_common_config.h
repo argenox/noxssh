@@ -71,16 +71,29 @@
 #ifndef NOXSSH_ENABLE_PQC
 #define NOXSSH_ENABLE_PQC 1
 #endif
+/* Streamlined NTRU Prime hybrid key exchange (sntrup761x25519-sha512). CMake sets
+ * this from NOXSSH_ENABLE_SNTRUP761; it needs NoxTLS SHA-512. */
+#ifndef NOXSSH_ENABLE_SNTRUP761
+#define NOXSSH_ENABLE_SNTRUP761 1
+#endif
 
 /* Algorithm offers, most preferred first. Only algorithms NoxSSH implements are
  * listed: negotiation (RFC 4253 section 7.1) picks the first client entry the
  * server also offers, so an unimplemented entry could be selected. */
-#ifndef NETNOX_SSH_KEX_ALG_LIST
+/* Same order as OpenSSH 10: ML-KEM hybrid, sntrup761 hybrid, then X25519. */
 #if NOXSSH_ENABLE_PQC
-#define NETNOX_SSH_KEX_ALG_LIST "mlkem768x25519-sha256,curve25519-sha256,curve25519-sha256@libssh.org"
+#define NETNOX_SSH_KEX_LIST_MLKEM "mlkem768x25519-sha256,"
 #else
-#define NETNOX_SSH_KEX_ALG_LIST "curve25519-sha256,curve25519-sha256@libssh.org"
+#define NETNOX_SSH_KEX_LIST_MLKEM ""
 #endif
+#if NOXSSH_ENABLE_SNTRUP761
+#define NETNOX_SSH_KEX_LIST_SNTRUP "sntrup761x25519-sha512,sntrup761x25519-sha512@openssh.com,"
+#else
+#define NETNOX_SSH_KEX_LIST_SNTRUP ""
+#endif
+#ifndef NETNOX_SSH_KEX_ALG_LIST
+#define NETNOX_SSH_KEX_ALG_LIST \
+    NETNOX_SSH_KEX_LIST_MLKEM NETNOX_SSH_KEX_LIST_SNTRUP "curve25519-sha256,curve25519-sha256@libssh.org"
 #endif
 /* Client host key algorithms. ssh-rsa (RSA with SHA-1) is still verifiable but no
  * longer offered by default, matching OpenSSH 8.8+. */
@@ -111,13 +124,13 @@
 #ifndef NETNOX_SSH_MAX_ALG_LIST_LEN
 #define NETNOX_SSH_MAX_ALG_LIST_LEN (255u)
 #endif
-/* Exchange hash / session identifier length (every supported KEX uses SHA-256). */
+/* Largest exchange hash / session identifier (SHA-512, sntrup761x25519-sha512). */
 #ifndef NETNOX_SSH_KEX_HASH_LEN
-#define NETNOX_SSH_KEX_HASH_LEN (32u)
+#define NETNOX_SSH_KEX_HASH_LEN (64u)
 #endif
-/* Largest wire-encoded shared secret K (mpint of a 32-byte value). */
+/* Largest wire-encoded shared secret K (string of a 64-byte SHA-512 hash). */
 #ifndef NETNOX_SSH_KEX_K_ENC_MAX
-#define NETNOX_SSH_KEX_K_ENC_MAX (40u)
+#define NETNOX_SSH_KEX_K_ENC_MAX (72u)
 #endif
 /* Largest cipher key (AES-256). */
 #ifndef NETNOX_SSH_CIPHER_KEY_MAX

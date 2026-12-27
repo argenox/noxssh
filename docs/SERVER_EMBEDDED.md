@@ -4,12 +4,15 @@
 
 `netnox_ssh_server_t` (`common/noxssh_server.h`) implements one SSH-2 **server**
 role over a byte stream. It uses the same algorithms as the stock client
-(`mlkem768x25519-sha256` or `curve25519-sha256` with strict KEX, `ssh-ed25519`,
+(`mlkem768x25519-sha256`, `sntrup761x25519-sha512` or `curve25519-sha256` with
+strict KEX, `ssh-ed25519`,
 `aes256-ctr` / `aes128-ctr`, `hmac-sha2-256`); call
 `netnox_ssh_server_set_kex_algorithms()` to restrict the key exchange list.
 ML-KEM adds about 3.6 KiB of key material per exchange on the client and a
 1.2 KiB encapsulation key plus 1.1 KiB ciphertext on the wire; build with
-`-DNOXSSH_ENABLE_PQC=OFF` for classical-only targets.
+`-DNOXSSH_ENABLE_PQC=OFF` for classical-only targets. sntrup761 has similar
+wire sizes (1158-byte key, 1039-byte ciphertext) and uses up to about 40 KiB of
+stack during a key exchange; disable it with `-DNOXSSH_ENABLE_SNTRUP761=OFF`.
 
 The reference daemon **`noxsshd`** (`server/main.c`) binds a TCP socket and
 calls `netnox_ssh_server_serve_one()` per accepted connection.

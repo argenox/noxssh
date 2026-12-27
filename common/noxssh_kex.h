@@ -39,9 +39,13 @@
  *   C_INIT = ML-KEM-768 encapsulation key || X25519 public key, the server
  *   replies S_REPLY = ML-KEM-768 ciphertext || X25519 public key, and
  *   K = SHA-256(K_PQ || K_CL) is encoded as an SSH string.
+ * - sntrup761x25519-sha512 (draft-ietf-sshm-ntruprime-ssh, OpenSSH 8.5+ as
+ *   sntrup761x25519-sha512@openssh.com): post-quantum hybrid of Streamlined
+ *   NTRU Prime sntrup761 and X25519, same layout as the ML-KEM hybrid, with
+ *   SHA-512 as the exchange hash: K = SHA-512(K_PQ || K_CL) as an SSH string.
  *
- * Every method here uses SHA-256 as its hash, so the exchange hash H and the
- * session identifier are always 32 bytes.
+ * The exchange hash H (and so the session identifier) is as long as the
+ * method's hash: 32 bytes for SHA-256 methods, 64 for sntrup761x25519-sha512.
  */
 
 #ifndef _NOXSSH_KEX_H_
@@ -62,6 +66,10 @@ extern "C" {
 #define NOXSSH_KEX_NAME_CURVE25519_LIBSSH "curve25519-sha256@libssh.org"
 /** @brief Key exchange method name: ML-KEM-768 + X25519 post-quantum hybrid. */
 #define NOXSSH_KEX_NAME_MLKEM768X25519 "mlkem768x25519-sha256"
+/** @brief Key exchange method name: sntrup761 + X25519 post-quantum hybrid. */
+#define NOXSSH_KEX_NAME_SNTRUP761X25519 "sntrup761x25519-sha512"
+/** @brief Pre-standard alias of sntrup761x25519-sha512 (OpenSSH 8.5 - 9.8). */
+#define NOXSSH_KEX_NAME_SNTRUP761X25519_OPENSSH "sntrup761x25519-sha512@openssh.com"
 /** @brief Strict key exchange marker sent by clients (first KEXINIT only). */
 #define NOXSSH_KEX_STRICT_CLIENT "kex-strict-c-v00@openssh.com"
 /** @brief Strict key exchange marker sent by servers (first KEXINIT only). */
@@ -72,8 +80,8 @@ extern "C" {
 /** @brief Cipher name: AES-256 in SDCTR mode (RFC 4344). */
 #define NOXSSH_CIPHER_NAME_AES256_CTR "aes256-ctr"
 
-/** @brief SHA-256 output length; H and session_id length for every method. */
-#define NOXSSH_KEX_HASH_LEN (32u)
+/** @brief Longest exchange hash (SHA-512); H and session_id never exceed it. */
+#define NOXSSH_KEX_HASH_MAX (64u)
 /** @brief X25519 key and shared secret length. */
 #define NOXSSH_X25519_LEN (32u)
 /** @brief ML-KEM-768 encapsulation (public) key length (FIPS 203). */
@@ -84,13 +92,19 @@ extern "C" {
 #define NOXSSH_MLKEM768_CT_LEN (1088u)
 /** @brief ML-KEM shared secret length. */
 #define NOXSSH_MLKEM_SS_LEN (32u)
+/** @brief sntrup761 public key length. */
+#define NOXSSH_SNTRUP761_PUBLIC_LEN (1158u)
+/** @brief sntrup761 secret key length. */
+#define NOXSSH_SNTRUP761_SECRET_LEN (1763u)
+/** @brief sntrup761 ciphertext length. */
+#define NOXSSH_SNTRUP761_CIPHER_LEN (1039u)
 
 /** @brief Largest client KEX init value (mlkem768x25519: 1184 + 32). */
 #define NOXSSH_KEX_CLIENT_INIT_MAX (NOXSSH_MLKEM768_PK_LEN + NOXSSH_X25519_LEN)
 /** @brief Largest server KEX reply value (mlkem768x25519: 1088 + 32). */
 #define NOXSSH_KEX_SERVER_REPLY_MAX (NOXSSH_MLKEM768_CT_LEN + NOXSSH_X25519_LEN)
-/** @brief Largest wire-encoded shared secret K (mpint of 32 bytes: 4 + 1 + 32). */
-#define NOXSSH_KEX_K_ENC_MAX (40u)
+/** @brief Largest wire-encoded shared secret K (string of a 64-byte SHA-512 hash: 4 + 64). */
+#define NOXSSH_KEX_K_ENC_MAX (72u)
 /** @brief Largest symmetric cipher key (AES-256). */
 #define NOXSSH_CIPHER_KEY_MAX (32u)
 
@@ -99,7 +113,8 @@ typedef enum
 {
     NOXSSH_KEX_NONE = 0,
     NOXSSH_KEX_CURVE25519_SHA256,
-    NOXSSH_KEX_MLKEM768X25519_SHA256
+    NOXSSH_KEX_MLKEM768X25519_SHA256,
+    NOXSSH_KEX_SNTRUP761X25519_SHA512
 } noxssh_kex_alg_t;
 
 /** @brief Supported transport ciphers. */
@@ -120,6 +135,10 @@ typedef struct
     uint8_t mlkem_pk[NOXSSH_MLKEM768_PK_LEN];
     uint8_t mlkem_sk[NOXSSH_MLKEM768_SK_LEN];
 #endif
+#if NOXSSH_ENABLE_SNTRUP761
+    uint8_t sntrup_pk[NOXSSH_SNTRUP761_PUBLIC_LEN];
+    uint8_t sntrup_sk[NOXSSH_SNTRUP761_SECRET_LEN];
+#endif
 } noxssh_kex_client_state_t;
 
 /** @brief Wipe memory holding secrets (cannot be optimised away). */
@@ -133,6 +152,8 @@ noxssh_kex_alg_t noxssh_kex_alg_from_name(const uint8_t * name, uint32_t name_le
 const char * noxssh_kex_alg_name(noxssh_kex_alg_t alg);
 /** @brief 1 when the method resists a quantum adversary (hybrid PQ KEM). */
 int noxssh_kex_alg_is_pq(noxssh_kex_alg_t alg);
+/** @brief Output length of the method's hash: 32 (SHA-256) or 64 (SHA-512); 0 if unknown. */
+uint32_t noxssh_kex_hash_len(noxssh_kex_alg_t alg);
 
 /** @brief Map a wire name to a cipher (NOXSSH_CIPHER_NONE if unknown). */
 noxssh_cipher_alg_t noxssh_cipher_from_name(const uint8_t * name, uint32_t name_len);
@@ -209,28 +230,31 @@ netnox_return_t noxssh_kex_server_reply(noxssh_kex_alg_t alg,
                                         uint8_t * out_k_enc, uint32_t k_enc_max, uint32_t * out_k_enc_len);
 
 /**
- * @brief Exchange hash H = SHA-256(V_C || V_S || I_C || I_S || K_S || Q_C || Q_S || K).
+ * @brief Exchange hash H = HASH(V_C || V_S || I_C || I_S || K_S || Q_C || Q_S || K),
+ *        HASH being the method's hash (noxssh_kex_hash_len() bytes).
  *
  * The identification strings, KEXINIT payloads, host key blob and the two
  * ephemeral values are each hashed as an SSH string; @p k_enc is hashed as given
  * (it is already wire encoded). Streams through SHA-256, so payload sizes are
  * not limited by a staging buffer.
  */
-netnox_return_t noxssh_kex_exchange_hash(const char * v_c, const char * v_s,
+netnox_return_t noxssh_kex_exchange_hash(noxssh_kex_alg_t alg,
+                                         const char * v_c, const char * v_s,
                                          const uint8_t * i_c, uint32_t i_c_len,
                                          const uint8_t * i_s, uint32_t i_s_len,
                                          const uint8_t * k_s, uint32_t k_s_len,
                                          const uint8_t * q_c, uint32_t q_c_len,
                                          const uint8_t * q_s, uint32_t q_s_len,
                                          const uint8_t * k_enc, uint32_t k_enc_len,
-                                         uint8_t out_h[NOXSSH_KEX_HASH_LEN]);
+                                         uint8_t * out_h, uint32_t out_max, uint32_t * out_h_len);
 
 /**
  * @brief RFC 4253 section 7.2 key derivation:
  *        K1 = HASH(K || H || X || session_id), Kn = HASH(K || H || K1 || ... || Kn-1).
  */
-netnox_return_t noxssh_kex_derive_key(const uint8_t * k_enc, uint32_t k_enc_len,
-                                      const uint8_t h[NOXSSH_KEX_HASH_LEN],
+netnox_return_t noxssh_kex_derive_key(noxssh_kex_alg_t alg,
+                                      const uint8_t * k_enc, uint32_t k_enc_len,
+                                      const uint8_t * h, uint32_t h_len,
                                       const uint8_t * session_id, uint32_t session_id_len,
                                       uint8_t selector,
                                       uint8_t * out, uint32_t out_len);

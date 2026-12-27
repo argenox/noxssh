@@ -7,7 +7,8 @@
 
 NoxSSH 0.4.0 moves to NoxTLS 0.4.0 and adds post-quantum hybrid key exchange
 (`mlkem768x25519-sha256`) to the client and to `noxsshd`, on by default and
-interoperable with OpenSSH 9.9+. It adds strict key exchange (Terrapin
+interoperable with OpenSSH 9.9+, plus `sntrup761x25519-sha512` (Streamlined
+NTRU Prime) for OpenSSH 8.5+ peers. It adds strict key exchange (Terrapin
 mitigation), AES-256-CTR, real RFC 4253 algorithm negotiation, and fixes
 several bugs that stopped sessions with OpenSSH servers from completing.
 
@@ -17,6 +18,13 @@ several bugs that stopped sessions with OpenSSH servers from completing.
 - `mlkem768x25519-sha256` (draft-ietf-sshm-mlkem-hybrid-kex): ML-KEM-768
   (FIPS 203) hybridized with X25519, K = SHA-256(K_PQ || K_CL). Preferred by
   default in the client and server; `curve25519-sha256` remains as fallback.
+- `sntrup761x25519-sha512` and `sntrup761x25519-sha512@openssh.com`
+  (draft-ietf-sshm-ntruprime-ssh): sntrup761 hybridized with X25519, SHA-512
+  exchange hash (64-byte session identifier), K = SHA-512(K_PQ || K_CL).
+  NoxTLS has no sntrup761, so NoxSSH carries its own constant-time
+  implementation of the round 3 scheme (`common/noxssh_sntrup761.c`), using
+  NoxTLS for SHA-512 and its AES-256 DRBG. CMake option
+  `NOXSSH_ENABLE_SNTRUP761` (default `ON`).
 - The client prints the negotiated algorithms and warns, like OpenSSH 10.1+,
   when a connection is not post-quantum.
 - `noxssh --kex-algorithms list`, `KexAlgorithms` in `~/.ssh/config`,
@@ -74,9 +82,16 @@ several bugs that stopped sessions with OpenSSH servers from completing.
 - `test_kex` (all platforms): negotiation, both key exchange methods,
   wrong-length and corrupted-ciphertext handling, and exchange hash / key
   derivation vectors computed independently.
-- `test_loopback` (POSIX): client and server over a socketpair for
-  post-quantum, classical and post-quantum-only configurations, including
-  strict KEX, publickey auth, exec output and exit status.
+- `test_sntrup761` (all platforms): exhaustive modular reduction, the
+  constant-time sorting network, encoding lengths and round trips, both
+  polynomial inversions checked by multiplication, short-polynomial weight,
+  and KEM round trips with implicit rejection.
+- `test_loopback` (POSIX): client and server over a socketpair for ML-KEM,
+  sntrup761 (both names), classical and post-quantum-only configurations,
+  including strict KEX, publickey auth, exec output and exit status.
+- sntrup761x25519 interoperates with OpenSSH 10.3 in both directions
+  (noxssh with OpenSSH sshd, OpenSSH ssh with the NoxSSH server), including
+  repeated handshakes and mid-session rekeys.
 - `scripts/ci_smoke_sshd.sh` checks post-quantum and classical noxssh sessions,
   the remote exit status, and OpenSSH post-quantum interop when the runner's
   OpenSSH supports it.
@@ -85,4 +100,6 @@ several bugs that stopped sessions with OpenSSH servers from completing.
 
 - `noxsshd` still closes the connection at the 256 MiB rekey limit rather than
   rekeying in-session.
-- `sntrup761x25519-sha512` and `mlkem1024nistp384-sha384` are not implemented.
+- `mlkem768nistp256-sha256` and `mlkem1024nistp384-sha384` are not implemented.
+- sntrup761 has no official known-answer test in the suite; its correctness
+  is established by the internal algebraic checks and OpenSSH interop.

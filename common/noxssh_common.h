@@ -203,6 +203,7 @@ typedef struct
     uint8_t session_id[NETNOX_SSH_KEX_HASH_LEN]; /**< H of the first key exchange; never changes. */
     uint8_t session_id_len;
     uint8_t exchange_hash[NETNOX_SSH_KEX_HASH_LEN]; /**< H of the latest key exchange. */
+    uint8_t exchange_hash_len;
     uint8_t kex_k_enc[NETNOX_SSH_KEX_K_ENC_MAX];    /**< Wire-encoded shared secret K. */
     uint32_t kex_k_enc_len;
     uint8_t c2s_iv[16];
