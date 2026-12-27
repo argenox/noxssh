@@ -33,6 +33,7 @@
 
 #include <stdint.h>
 #include "noxssh_common_config.h"
+#include "../client/version.h"
 
 /**
  * Minimal return codes used by noxssh/netnox_ssh without full NetNox dependency.
@@ -56,10 +57,14 @@ typedef struct netnox_interface_s netnox_interface_t;
 
 /** @brief Default SSH port (22). */
 #define NETNOX_SSH_DEFAULT_PORT (22u)
-/** @brief Default SSH client identification string. */
-#define NETNOX_SSH_DEFAULT_CLIENT_IDENT "SSH-2.0-noxssh_0.1"
-/** @brief Default SSH server identification string. */
-#define NETNOX_SSH_DEFAULT_SERVER_IDENT "SSH-2.0-noxsshd_0.1"
+/** @brief Default SSH client identification string (tracks client/version.h). */
+#ifndef NETNOX_SSH_DEFAULT_CLIENT_IDENT
+#define NETNOX_SSH_DEFAULT_CLIENT_IDENT "SSH-2.0-noxssh_" NOXSSH_VERSION_STRING
+#endif
+/** @brief Default SSH server identification string (tracks client/version.h). */
+#ifndef NETNOX_SSH_DEFAULT_SERVER_IDENT
+#define NETNOX_SSH_DEFAULT_SERVER_IDENT "SSH-2.0-noxsshd_" NOXSSH_VERSION_STRING
+#endif
 
 /** @brief SSH message number for disconnect. */
 #define NETNOX_SSH_MSG_DISCONNECT (1u)
